@@ -109,10 +109,10 @@ TEST_F(RepositoryTest, SeedsOnlyOnceAcrossTwoStartups) {
 }
 
 TEST_F(RepositoryTest, DoesNotReseedATableThatStillHasTasks) {
-    { SqliteTaskRepository repo(db.path()); }
     {
-        sqlite::Database raw(db.path());
-        raw.exec("DELETE FROM tasks WHERE id IN (1, 2)");
+        SqliteTaskRepository repo(db.path());
+        ASSERT_TRUE(repo.remove(1));
+        ASSERT_TRUE(repo.remove(2));
     }
     SqliteTaskRepository reopened(db.path());
     EXPECT_EQ(ids_of(reopened.list()), (std::vector<long long>{3}));
@@ -173,20 +173,100 @@ TEST_F(RepositoryTest, ValuesAreBoundNotConcatenated) {
 }
 
 // ---------------------------------------------------------------------------
+// Update and delete
+// ---------------------------------------------------------------------------
+
+TEST_F(RepositoryTest, FullCrudCycle) {
+    SqliteTaskRepository repo(db.path());
+
+    // Create
+    Task created = repo.create("Learn SQLite");
+    EXPECT_EQ(created.id, 4);
+
+    // Read
+    ASSERT_TRUE(repo.get(created.id).has_value());
+
+    // Update: title only, then done only, then both
+    auto renamed = repo.update(created.id, "Learn SQLite well", std::nullopt);
+    ASSERT_TRUE(renamed.has_value());
+    EXPECT_EQ(renamed->title, "Learn SQLite well");
+    EXPECT_FALSE(renamed->done);
+
+    auto finished = repo.update(created.id, std::nullopt, true);
+    ASSERT_TRUE(finished.has_value());
+    EXPECT_EQ(finished->title, "Learn SQLite well");
+    EXPECT_TRUE(finished->done);
+
+    auto both = repo.update(created.id, "Done learning", false);
+    ASSERT_TRUE(both.has_value());
+    EXPECT_EQ(both->title, "Done learning");
+    EXPECT_FALSE(both->done);
+    EXPECT_EQ(repo.get(created.id)->title, "Done learning");
+
+    // Delete
+    EXPECT_TRUE(repo.remove(created.id));
+    EXPECT_FALSE(repo.get(created.id).has_value());
+    EXPECT_EQ(repo.list().size(), 3u);
+}
+
+TEST_F(RepositoryTest, UnknownIdIsReportedAsMissing) {
+    SqliteTaskRepository repo(db.path());
+    EXPECT_FALSE(repo.get(999).has_value());
+    EXPECT_FALSE(repo.update(999, "x", true).has_value());
+    EXPECT_FALSE(repo.remove(999));
+    EXPECT_EQ(repo.list().size(), 3u);  // nothing was created by the failed update
+}
+
+TEST_F(RepositoryTest, UpdateSetsUpdatedAt) {
+    SqliteTaskRepository repo(db.path());
+    {
+        // Backdate task 1 so the change is visible within the same second.
+        sqlite::Database raw(db.path());
+        raw.exec("UPDATE tasks SET updated_at = '2000-01-01 00:00:00', created_at = '2000-01-01 00:00:00' WHERE id = 1");
+    }
+    ASSERT_TRUE(repo.update(1, std::nullopt, true).has_value());
+
+    sqlite::Database raw(db.path());
+    auto stmt = raw.prepare("SELECT created_at, updated_at FROM tasks WHERE id = 1");
+    ASSERT_TRUE(stmt.step());
+    EXPECT_EQ(stmt.column_text(0), "2000-01-01 00:00:00");  // created_at is never touched
+    EXPECT_GT(stmt.column_text(1), "2000-01-01 00:00:00");
+}
+
+TEST_F(RepositoryTest, IdsAreNeverReused) {
+    SqliteTaskRepository repo(db.path());
+    Task a = repo.create("a");
+    ASSERT_TRUE(repo.remove(a.id));
+    Task b = repo.create("b");
+    EXPECT_EQ(b.id, a.id + 1);  // AUTOINCREMENT
+}
+
+// ---------------------------------------------------------------------------
 // Persistence
 // ---------------------------------------------------------------------------
 
 TEST_F(RepositoryTest, DataSurvivesCloseAndReopen) {
+    long long kept_id = 0;
     {
         SqliteTaskRepository repo(db.path());
-        repo.create("Persist me");
-        repo.create("Me too");
+        kept_id = repo.create("Persist me").id;
+        repo.create("Delete me");
+        ASSERT_TRUE(repo.update(kept_id, std::nullopt, true).has_value());
+        ASSERT_TRUE(repo.update(1, "Buy groceries and milk", std::nullopt).has_value());
+        ASSERT_TRUE(repo.remove(kept_id + 1));
     }  // connection closed here
 
     SqliteTaskRepository reopened(db.path());
-    EXPECT_EQ(ids_of(reopened.list()), (std::vector<long long>{1, 2, 3, 4, 5}));
-    EXPECT_EQ(reopened.get(4)->title, "Persist me");
-    EXPECT_EQ(reopened.get(5)->title, "Me too");
+    EXPECT_EQ(ids_of(reopened.list()), (std::vector<long long>{1, 2, 3, kept_id}));
+    auto kept = reopened.get(kept_id);
+    ASSERT_TRUE(kept.has_value());
+    EXPECT_EQ(kept->title, "Persist me");
+    EXPECT_TRUE(kept->done);
+    EXPECT_EQ(reopened.get(1)->title, "Buy groceries and milk");
+    EXPECT_FALSE(reopened.get(kept_id + 1).has_value());
+
+    // AUTOINCREMENT state survives too: the deleted id is not handed out again.
+    EXPECT_EQ(reopened.create("Next").id, kept_id + 2);
 }
 
 // ---------------------------------------------------------------------------
@@ -205,6 +285,7 @@ TEST_F(RepositoryTest, ConcurrentWritesFromManyThreads) {
             for (int i = 0; i < kPerThread; ++i) {
                 Task task = repo.create("t" + std::to_string(t) + "-" + std::to_string(i));
                 ids[t].push_back(task.id);
+                repo.update(task.id, std::nullopt, i % 2 == 0);
                 repo.get(task.id);
                 repo.list();
             }

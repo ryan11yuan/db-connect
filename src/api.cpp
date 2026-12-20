@@ -130,6 +130,45 @@ void register_routes(httplib::Server& server, TaskRepository& store) {
         send_json(res, 201, task);
     });
 
+    server.Put(kTaskPath, [&store](const httplib::Request& req, httplib::Response& res) {
+        auto id = parse_task_id(req, res);
+        if (!id) return;
+        if (!store.get(*id)) return send_error(res, 404, not_found_message(std::to_string(*id)));
+
+        auto body = parse_json_object(req, res);
+        if (!body) return;
+        if (body->empty()) {
+            return send_error(res, 400, "Request body must contain at least one of 'title' or 'done'");
+        }
+        for (const auto& [key, value] : body->items()) {
+            if (key != "title" && key != "done") {
+                return send_error(res, 400, "Unknown field '" + key + "'; allowed fields are 'title' and 'done'");
+            }
+        }
+
+        std::optional<std::string> title;
+        if (body->contains("title")) {
+            title = parse_title(body->at("title"), res);
+            if (!title) return;
+        }
+        std::optional<bool> done;
+        if (body->contains("done")) {
+            if (!body->at("done").is_boolean()) return send_error(res, 400, "Field 'done' must be a boolean");
+            done = body->at("done").get<bool>();
+        }
+
+        auto task = store.update(*id, title, done);
+        if (!task) return send_error(res, 404, not_found_message(std::to_string(*id)));  // deleted concurrently
+        send_json(res, 200, *task);
+    });
+
+    server.Delete(kTaskPath, [&store](const httplib::Request& req, httplib::Response& res) {
+        auto id = parse_task_id(req, res);
+        if (!id) return;
+        if (!store.remove(*id)) return send_error(res, 404, not_found_message(std::to_string(*id)));
+        res.status = 204;
+    });
+
     // --- Errors: every 4xx/5xx response carries a JSON {"error": ...} body ---
 
     server.set_error_handler([](const httplib::Request& req, httplib::Response& res) {

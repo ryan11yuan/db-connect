@@ -35,4 +35,6 @@ if the table is empty, so restarting never duplicates them.
 | GET    | `/health` | Health check: `{"status": "ok"}` |
 | GET    | `/tasks`      | All tasks (`SELECT * FROM tasks`)                        |
 | POST   | `/tasks`      | Create a task from `{"title": "..."}` (`INSERT`); 201 with the new task, 400 if `title` is missing, not a string or empty |
+| PUT    | `/tasks/{id}` | Update `title` and/or `done` (`UPDATE`, also sets `updated_at`); 200 with the task, 400 for an invalid or empty body, 404 for an unknown id |
+| DELETE | `/tasks/{id}` | Delete a task (`DELETE`); 204 with an empty body, 404 for an unknown id |
 | GET    | `/tasks/{id}` | One task (`SELECT … WHERE id = ?`); 404 `{"error": "Task <id> not found"}`, 400 for a non-integer id |

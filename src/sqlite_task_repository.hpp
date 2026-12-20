@@ -24,6 +24,9 @@ public:
     std::vector<Task> list() const override;
     std::optional<Task> get(long long id) const override;
     Task create(const std::string& title) override;
+    std::optional<Task> update(long long id, const std::optional<std::string>& title,
+                               std::optional<bool> done) override;
+    bool remove(long long id) override;
 
 private:
     void insert_example_tasks();

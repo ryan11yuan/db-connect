@@ -28,6 +28,11 @@ public:
     virtual std::vector<Task> list() const = 0;  // all tasks, by id
     virtual std::optional<Task> get(long long id) const = 0;
     virtual Task create(const std::string& title) = 0;
+    // Changes only the fields that are set. Returns std::nullopt if no task has this id.
+    virtual std::optional<Task> update(long long id, const std::optional<std::string>& title,
+                                       std::optional<bool> done) = 0;
+    // Returns false if no task has this id.
+    virtual bool remove(long long id) = 0;
 };
 
 struct ExampleTask {

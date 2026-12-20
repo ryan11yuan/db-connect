@@ -10,6 +10,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -208,6 +209,13 @@ TEST_F(ApiTest, CreateTask) {
     ASSERT_TRUE(res2);
     EXPECT_EQ(res2->status, 201);
     EXPECT_EQ(body_of(res2), json::parse(R"({"id":5,"title":"Trimmed","done":false})"));
+
+    // AUTOINCREMENT: a deleted id is never handed out again.
+    cli().Delete("/tasks/5");
+    auto res3 = cli().Post("/tasks", R"({"title": "Again"})", kJson);
+    ASSERT_TRUE(res3);
+    EXPECT_EQ(res3->status, 201);
+    EXPECT_EQ(body_of(res3)["id"], 6);
 }
 
 TEST_F(ApiTest, CreateTaskValidation) {
@@ -227,10 +235,112 @@ TEST_F(ApiTest, CreateTaskValidation) {
     EXPECT_EQ(body_of(list).size(), 3u);  // nothing was inserted
 }
 
-TEST_F(ApiTest, BodylessPostAnswersImmediately) {
+TEST_F(ApiTest, BodylessPostAndPutAnswerImmediately) {
     const int port = server_->port();
     EXPECT_EQ(raw_request_status_line(port, "POST /tasks HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"),
               "HTTP/1.1 400 Bad Request");
+    EXPECT_EQ(raw_request_status_line(port, "PUT /tasks/1 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"),
+              "HTTP/1.1 400 Bad Request");
+}
+
+// ---------------------------------------------------------------------------
+// Update
+// ---------------------------------------------------------------------------
+
+TEST_F(ApiTest, UpdateTask) {
+    auto title_only = cli().Put("/tasks/1", R"({"title": "Buy groceries and bread"})", kJson);
+    ASSERT_TRUE(title_only);
+    EXPECT_EQ(title_only->status, 200);
+    EXPECT_EQ(body_of(title_only),
+              json::parse(R"({"id":1,"title":"Buy groceries and bread","done":false})"));
+
+    auto done_only = cli().Put("/tasks/1", R"({"done": true})", kJson);
+    ASSERT_TRUE(done_only);
+    EXPECT_EQ(done_only->status, 200);
+    EXPECT_EQ(body_of(done_only),
+              json::parse(R"({"id":1,"title":"Buy groceries and bread","done":true})"));
+
+    auto both = cli().Put("/tasks/3", R"({"title": "Walk the cat", "done": true})", kJson);
+    ASSERT_TRUE(both);
+    EXPECT_EQ(both->status, 200);
+    EXPECT_EQ(body_of(both), json::parse(R"({"id":3,"title":"Walk the cat","done":true})"));
+
+    auto persisted = cli().Get("/tasks/3");
+    ASSERT_TRUE(persisted);
+    EXPECT_EQ(body_of(persisted), body_of(both));
+}
+
+TEST_F(ApiTest, UpdateTaskValidation) {
+    auto before = cli().Get("/tasks/1");
+    ASSERT_TRUE(before);
+
+    EXPECT_TRUE(is_error(cli().Put("/tasks/999", R"({"done": true})", kJson), 404, "Task 999 not found"));
+    EXPECT_TRUE(is_error(cli().Put("/tasks/abc", R"({"done": true})", kJson), 400, "integer"));
+    EXPECT_TRUE(is_error(cli().Put("/tasks/1", "", kJson), 400, "required"));
+    EXPECT_TRUE(is_error(cli().Put("/tasks/1", "{}", kJson), 400, "at least one"));
+    EXPECT_TRUE(is_error(cli().Put("/tasks/1", "nope", kJson), 400, "valid JSON"));
+    EXPECT_TRUE(is_error(cli().Put("/tasks/1", "true", kJson), 400, "object"));
+    EXPECT_TRUE(is_error(cli().Put("/tasks/1", R"({"title": ""})", kJson), 400, "empty"));
+    EXPECT_TRUE(is_error(cli().Put("/tasks/1", R"({"title": 7})", kJson), 400, "string"));
+    EXPECT_TRUE(is_error(cli().Put("/tasks/1", R"({"done": "yes"})", kJson), 400, "boolean"));
+    EXPECT_TRUE(is_error(cli().Put("/tasks/1", R"({"done": 1})", kJson), 400, "boolean"));
+    EXPECT_TRUE(is_error(cli().Put("/tasks/1", R"({"priority": "high"})", kJson), 400, "Unknown field"));
+    // A valid field next to an invalid one must not partially apply.
+    EXPECT_TRUE(is_error(cli().Put("/tasks/1", R"({"title": "Changed", "done": "x"})", kJson), 400, "boolean"));
+
+    auto unchanged = cli().Get("/tasks/1");
+    ASSERT_TRUE(unchanged);
+    EXPECT_EQ(body_of(unchanged), body_of(before));  // no write happened
+}
+
+// ---------------------------------------------------------------------------
+// Delete
+// ---------------------------------------------------------------------------
+
+TEST_F(ApiTest, DeleteTask) {
+    auto res = cli().Delete("/tasks/2");
+    ASSERT_TRUE(res);
+    EXPECT_EQ(res->status, 204);
+    EXPECT_TRUE(res->body.empty());
+
+    EXPECT_TRUE(is_error(cli().Get("/tasks/2"), 404, "Task 2 not found"));
+    EXPECT_TRUE(is_error(cli().Delete("/tasks/2"), 404, "Task 2 not found"));
+    EXPECT_TRUE(is_error(cli().Delete("/tasks/abc"), 400, "integer"));
+
+    auto list = cli().Get("/tasks");
+    ASSERT_TRUE(list);
+    EXPECT_EQ(ids_of(body_of(list)), (Ids{1, 3}));
+}
+
+TEST_F(ApiTest, FullCrudCycle) {
+    auto created = cli().Post("/tasks", R"({"title": "Learn C++20"})", kJson);
+    ASSERT_TRUE(created);
+    ASSERT_EQ(created->status, 201);
+    const long long id = body_of(created)["id"].get<long long>();
+    const std::string path = "/tasks/" + std::to_string(id);
+
+    auto read = cli().Get(path);
+    ASSERT_TRUE(read);
+    EXPECT_EQ(read->status, 200);
+    EXPECT_EQ(body_of(read)["title"], "Learn C++20");
+
+    auto updated = cli().Put(path, R"({"done": true})", kJson);
+    ASSERT_TRUE(updated);
+    EXPECT_EQ(updated->status, 200);
+    EXPECT_EQ(body_of(updated)["done"], true);
+
+    auto list = cli().Get("/tasks");
+    ASSERT_TRUE(list);
+    auto ids = ids_of(body_of(list));
+    EXPECT_EQ(std::set<long long>(ids.begin(), ids.end()).count(id), 1u);
+
+    auto deleted = cli().Delete(path);
+    ASSERT_TRUE(deleted);
+    EXPECT_EQ(deleted->status, 204);
+    EXPECT_TRUE(deleted->body.empty());
+    EXPECT_TRUE(is_error(cli().Get(path), 404, "not found"));
+    EXPECT_TRUE(is_error(cli().Put(path, R"({"done": false})", kJson), 404, "not found"));
+    EXPECT_TRUE(is_error(cli().Delete(path), 404, "not found"));
 }
 
 // ---------------------------------------------------------------------------
@@ -239,8 +349,10 @@ TEST_F(ApiTest, BodylessPostAnswersImmediately) {
 
 TEST_F(ApiTest, TasksSurviveServerRestart) {
     auto a = cli().Post("/tasks", R"({"title": "Survives restarts"})", kJson);
-    auto b = cli().Post("/tasks", R"({"title": "Me too"})", kJson);
+    auto b = cli().Post("/tasks", R"({"title": "Gets deleted"})", kJson);
     ASSERT_TRUE(a && b);
+    cli().Put("/tasks/4", R"({"done": true})", kJson);
+    cli().Delete("/tasks/5");
     auto before = cli().Get("/tasks");
     ASSERT_TRUE(before);
 
@@ -249,6 +361,7 @@ TEST_F(ApiTest, TasksSurviveServerRestart) {
     auto after = cli().Get("/tasks");
     ASSERT_TRUE(after);
     EXPECT_EQ(body_of(after), body_of(before));
-    EXPECT_EQ(ids_of(body_of(after)), (Ids{1, 2, 3, 4, 5}));
-    EXPECT_EQ(body_of(cli().Get("/tasks/4"))["title"], "Survives restarts");
+    EXPECT_EQ(ids_of(body_of(after)), (Ids{1, 2, 3, 4}));
+    EXPECT_EQ(body_of(cli().Get("/tasks/4"))["done"], true);
+    EXPECT_TRUE(is_error(cli().Get("/tasks/5"), 404, "Task 5 not found"));
 }

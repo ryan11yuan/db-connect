@@ -28,6 +28,13 @@ constexpr const char* kInsert = "INSERT INTO tasks (title) VALUES (?1) RETURNING
 
 constexpr const char* kInsertExample = "INSERT INTO tasks (title, done) VALUES (?1, ?2)";
 
+// NULL for ?1 or ?2 means "keep the current value".
+constexpr const char* kUpdate =
+    "UPDATE tasks SET title = COALESCE(?1, title), done = COALESCE(?2, done), updated_at = datetime('now') "
+    "WHERE id = ?3 RETURNING " TASK_COLUMNS;
+
+constexpr const char* kDelete = "DELETE FROM tasks WHERE id = ?1";
+
 constexpr const char* kCount = "SELECT COUNT(*) FROM tasks";
 
 #undef TASK_COLUMNS
@@ -88,4 +95,33 @@ Task SqliteTaskRepository::create(const std::string& title) {
     Task task = read_task(stmt);
     stmt.run();
     return task;
+}
+
+std::optional<Task> SqliteTaskRepository::update(long long id, const std::optional<std::string>& title,
+                                                 std::optional<bool> done) {
+    std::lock_guard lock(mutex_);
+    auto stmt = db_.prepare(kUpdate);
+    if (title) {
+        stmt.bind_text(1, *title);
+    } else {
+        stmt.bind_null(1);
+    }
+    if (done) {
+        stmt.bind_int64(2, *done ? 1 : 0);
+    } else {
+        stmt.bind_null(2);
+    }
+    stmt.bind_int64(3, id);
+    if (!stmt.step()) return std::nullopt;  // no row with this id
+    Task task = read_task(stmt);
+    stmt.run();
+    return task;
+}
+
+bool SqliteTaskRepository::remove(long long id) {
+    std::lock_guard lock(mutex_);
+    auto stmt = db_.prepare(kDelete);
+    stmt.bind_int64(1, id);
+    stmt.run();
+    return db_.changes() > 0;
 }
