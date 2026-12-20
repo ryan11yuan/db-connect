@@ -68,7 +68,8 @@ endif()
 add_library(task_core STATIC
   src/api.cpp
   src/sqlite.cpp
-  src/sqlite_task_repository.cpp)
+  src/sqlite_task_repository.cpp
+  src/task_repository.cpp)
 target_include_directories(task_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(task_core
   PUBLIC  httplib::httplib nlohmann_json::nlohmann_json

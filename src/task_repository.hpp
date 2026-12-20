@@ -1,14 +1,32 @@
 #pragma once
 
-// Storage-agnostic TaskRepository interface. The HTTP layer (api.cpp) only
-// knows about this file, so the storage behind it can be swapped (SQLite
-// today; PostgreSQL or a key-value store later) without touching the handlers.
-//
-// Stage 0 only creates and seeds the database; the task operations (list,
-// get, create, update, remove) are added in the following stages.
+// Storage-agnostic task model and the TaskRepository interface. The HTTP layer
+// (api.cpp) only knows about this file, so the storage behind it can be swapped
+// (SQLite today; PostgreSQL or a key-value store later) without touching the
+// handlers.
+
+#include <optional>
+#include <string>
+#include <vector>
+
+#include <nlohmann/json.hpp>
+
+struct Task {
+    long long id = 0;
+    std::string title;
+    bool done = false;
+};
+
+void to_json(nlohmann::ordered_json& j, const Task& task);
+
+// Every implementation must be safe to call from several threads at once:
+// cpp-httplib serves requests from a thread pool.
 class TaskRepository {
 public:
     virtual ~TaskRepository() = default;
+
+    virtual std::vector<Task> list() const = 0;  // all tasks, by id
+    virtual std::optional<Task> get(long long id) const = 0;
 };
 
 struct ExampleTask {

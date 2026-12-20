@@ -1,5 +1,6 @@
 // Storage-layer tests: SqliteTaskRepository against a real, temporary database file.
 
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -10,6 +11,18 @@
 #include "temp_database.hpp"
 
 namespace {
+
+std::vector<long long> ids_of(const std::vector<Task>& tasks) {
+    std::vector<long long> ids;
+    for (const auto& t : tasks) ids.push_back(t.id);
+    return ids;
+}
+
+std::vector<std::string> titles_of(const std::vector<Task>& tasks) {
+    std::vector<std::string> titles;
+    for (const auto& t : tasks) titles.push_back(t.title);
+    return titles;
+}
 
 // Reads a single integer with a fixed SQL query, bypassing the repository.
 long long query_int(const std::string& db_path, const char* sql) {
@@ -75,21 +88,21 @@ TEST_F(RepositoryTest, UsesWalJournalMode) {
 }
 
 TEST_F(RepositoryTest, SeedsThreeExampleTasksIntoEmptyTable) {
-    { SqliteTaskRepository repo(db.path()); }
-
-    sqlite::Database raw(db.path());
-    auto stmt = raw.prepare("SELECT id, title, done FROM tasks ORDER BY id");
-    std::vector<std::string> rows;
-    while (stmt.step()) {
-        rows.push_back(std::to_string(stmt.column_int64(0)) + "|" + stmt.column_text(1) + "|" +
-                       std::to_string(stmt.column_int64(2)));
-    }
-    EXPECT_EQ(rows, (std::vector<std::string>{"1|Buy groceries|0", "2|Write the project README|1", "3|Walk the dog|0"}));
+    SqliteTaskRepository repo(db.path());
+    std::vector<Task> tasks = repo.list();
+    ASSERT_EQ(tasks.size(), 3u);
+    EXPECT_EQ(ids_of(tasks), (std::vector<long long>{1, 2, 3}));
+    EXPECT_EQ(titles_of(tasks),
+              (std::vector<std::string>{"Buy groceries", "Write the project README", "Walk the dog"}));
+    EXPECT_FALSE(tasks[0].done);
+    EXPECT_TRUE(tasks[1].done);
+    EXPECT_FALSE(tasks[2].done);
 }
 
 TEST_F(RepositoryTest, SeedsOnlyOnceAcrossTwoStartups) {
     { SqliteTaskRepository first_startup(db.path()); }
-    { SqliteTaskRepository second_startup(db.path()); }
+    SqliteTaskRepository second_startup(db.path());
+    EXPECT_EQ(second_startup.list().size(), 3u);
     EXPECT_EQ(query_int(db.path(), "SELECT COUNT(*) FROM tasks"), 3);
 }
 
@@ -99,9 +112,36 @@ TEST_F(RepositoryTest, DoesNotReseedATableThatStillHasTasks) {
         sqlite::Database raw(db.path());
         raw.exec("DELETE FROM tasks WHERE id IN (1, 2)");
     }
-    { SqliteTaskRepository reopened(db.path()); }
-    EXPECT_EQ(query_int(db.path(), "SELECT COUNT(*) FROM tasks"), 1);
-    EXPECT_EQ(query_int(db.path(), "SELECT id FROM tasks"), 3);
+    SqliteTaskRepository reopened(db.path());
+    EXPECT_EQ(ids_of(reopened.list()), (std::vector<long long>{3}));
+}
+
+// ---------------------------------------------------------------------------
+// Read
+// ---------------------------------------------------------------------------
+
+TEST_F(RepositoryTest, ListReturnsTasksInIdOrder) {
+    {
+        // Insert out of order straight into the table; list() must still sort by id.
+        SqliteTaskRepository repo(db.path());
+        sqlite::Database raw(db.path());
+        raw.exec("INSERT INTO tasks (id, title) VALUES (10, 'Ten'), (5, 'Five')");
+    }
+    SqliteTaskRepository repo(db.path());
+    EXPECT_EQ(ids_of(repo.list()), (std::vector<long long>{1, 2, 3, 5, 10}));
+}
+
+TEST_F(RepositoryTest, GetReturnsTheTaskOrNothing) {
+    SqliteTaskRepository repo(db.path());
+    std::optional<Task> task = repo.get(2);
+    ASSERT_TRUE(task.has_value());
+    EXPECT_EQ(task->id, 2);
+    EXPECT_EQ(task->title, "Write the project README");
+    EXPECT_TRUE(task->done);
+
+    EXPECT_FALSE(repo.get(999).has_value());
+    EXPECT_FALSE(repo.get(0).has_value());
+    EXPECT_FALSE(repo.get(-1).has_value());
 }
 
 TEST_F(RepositoryTest, OpeningAnUnwritablePathThrows) {

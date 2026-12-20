@@ -17,9 +17,26 @@ CREATE TABLE IF NOT EXISTS tasks (
 );
 )SQL";
 
+// The columns of a Task, in Task field order.
+#define TASK_COLUMNS "id, title, done"
+
+constexpr const char* kSelectAll = "SELECT " TASK_COLUMNS " FROM tasks ORDER BY id";
+
+constexpr const char* kSelectById = "SELECT " TASK_COLUMNS " FROM tasks WHERE id = ?1";
+
 constexpr const char* kInsertExample = "INSERT INTO tasks (title, done) VALUES (?1, ?2)";
 
 constexpr const char* kCount = "SELECT COUNT(*) FROM tasks";
+
+#undef TASK_COLUMNS
+
+Task read_task(const sqlite::Statement& stmt) {
+    return Task{
+        stmt.column_int64(0),
+        stmt.column_text(1),
+        stmt.column_int64(2) != 0,
+    };
+}
 
 }  // namespace
 
@@ -43,4 +60,20 @@ void SqliteTaskRepository::insert_example_tasks() {
         auto stmt = db_.prepare(kInsertExample);
         stmt.bind_text(1, example.title).bind_int64(2, example.done ? 1 : 0).run();
     }
+}
+
+std::vector<Task> SqliteTaskRepository::list() const {
+    std::lock_guard lock(mutex_);
+    auto stmt = db_.prepare(kSelectAll);
+    std::vector<Task> tasks;
+    while (stmt.step()) tasks.push_back(read_task(stmt));
+    return tasks;
+}
+
+std::optional<Task> SqliteTaskRepository::get(long long id) const {
+    std::lock_guard lock(mutex_);
+    auto stmt = db_.prepare(kSelectById);
+    stmt.bind_int64(1, id);
+    if (!stmt.step()) return std::nullopt;
+    return read_task(stmt);
 }

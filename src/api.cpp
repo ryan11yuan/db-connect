@@ -2,6 +2,8 @@
 
 #include <exception>
 #include <iostream>
+#include <optional>
+#include <regex>
 #include <string>
 
 #include <nlohmann/json.hpp>
@@ -23,9 +25,35 @@ void send_error(httplib::Response& res, int status, const std::string& message) 
     send_json(res, status, json{{"error", message}});
 }
 
+std::string not_found_message(const std::string& id) { return "Task " + id + " not found"; }
+
+// ---------------------------------------------------------------------------
+// Input parsing. Each helper writes the error response itself and returns
+// std::nullopt on failure, so handlers can simply `if (!x) return;`.
+// ---------------------------------------------------------------------------
+
+// The {id} path segment: 400 if it is not an integer, 404 if it is an integer
+// too large to be any task's id.
+std::optional<long long> parse_task_id(const httplib::Request& req, httplib::Response& res) {
+    static const std::regex integer(R"(-?\d+)");
+    const std::string raw = req.matches[1].str();
+    if (!std::regex_match(raw, integer)) {
+        send_error(res, 400, "Task id must be an integer, got '" + raw + "'");
+        return std::nullopt;
+    }
+    try {
+        return std::stoll(raw);
+    } catch (const std::out_of_range&) {
+        send_error(res, 404, not_found_message(raw));
+        return std::nullopt;
+    }
+}
+
 }  // namespace
 
-void register_routes(httplib::Server& server, TaskRepository& /*store: used from Stage 1 on*/) {
+void register_routes(httplib::Server& server, TaskRepository& store) {
+    constexpr const char* kTaskPath = R"(/tasks/([^/]+))";
+
     // --- Meta -------------------------------------------------------------
 
     server.Get("/", [](const httplib::Request&, httplib::Response& res) {
@@ -34,6 +62,20 @@ void register_routes(httplib::Server& server, TaskRepository& /*store: used from
 
     server.Get("/health", [](const httplib::Request&, httplib::Response& res) {
         send_json(res, 200, json{{"status", "ok"}});
+    });
+
+    // --- Tasks ------------------------------------------------------------
+
+    server.Get("/tasks", [&store](const httplib::Request&, httplib::Response& res) {
+        send_json(res, 200, store.list());
+    });
+
+    server.Get(kTaskPath, [&store](const httplib::Request& req, httplib::Response& res) {
+        auto id = parse_task_id(req, res);
+        if (!id) return;
+        auto task = store.get(*id);
+        if (!task) return send_error(res, 404, not_found_message(std::to_string(*id)));
+        send_json(res, 200, *task);
     });
 
     // --- Errors: every 4xx/5xx response carries a JSON {"error": ...} body ---

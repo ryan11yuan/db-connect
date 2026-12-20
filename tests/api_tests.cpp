@@ -6,6 +6,7 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <vector>
 
 #include <gtest/gtest.h>
 #include <httplib.h>
@@ -20,6 +21,14 @@ using json = nlohmann::json;
 namespace {
 
 json body_of(const httplib::Result& res) { return json::parse(res->body, nullptr, false); }
+
+std::vector<long long> ids_of(const json& tasks) {
+    std::vector<long long> ids;
+    for (const auto& t : tasks) ids.push_back(t["id"].get<long long>());
+    return ids;
+}
+
+using Ids = std::vector<long long>;
 
 // Every error must be JSON with a non-empty string "error" field.
 ::testing::AssertionResult is_error(const httplib::Result& res, int status, const std::string& contains = "") {
@@ -109,4 +118,33 @@ TEST_F(ApiTest, StartingTheServerCreatesTheDatabase) {
 TEST_F(ApiTest, UnknownRoutes) {
     EXPECT_TRUE(is_error(cli().Get("/nope"), 404, "No route"));
     EXPECT_TRUE(is_error(cli().Get("/tasks/1/extra"), 404, "No route"));
+}
+
+// ---------------------------------------------------------------------------
+// Read
+// ---------------------------------------------------------------------------
+
+TEST_F(ApiTest, ListTasks) {
+    auto res = cli().Get("/tasks");
+    ASSERT_TRUE(res);
+    ASSERT_EQ(res->status, 200);
+    EXPECT_NE(res->get_header_value("Content-Type").find("application/json"), std::string::npos);
+    json tasks = body_of(res);
+    ASSERT_TRUE(tasks.is_array());
+    EXPECT_EQ(tasks, json::parse(R"([
+        {"id":1,"title":"Buy groceries","done":false},
+        {"id":2,"title":"Write the project README","done":true},
+        {"id":3,"title":"Walk the dog","done":false}])"));
+    for (const auto& t : tasks) EXPECT_TRUE(t["done"].is_boolean());  // a JSON boolean, not SQLite's 0/1
+}
+
+TEST_F(ApiTest, GetTask) {
+    auto res = cli().Get("/tasks/1");
+    ASSERT_TRUE(res);
+    EXPECT_EQ(res->status, 200);
+    EXPECT_EQ(body_of(res), json::parse(R"({"id":1,"title":"Buy groceries","done":false})"));
+
+    EXPECT_TRUE(is_error(cli().Get("/tasks/999"), 404, "Task 999 not found"));
+    EXPECT_TRUE(is_error(cli().Get("/tasks/99999999999999999999999"), 404, "not found"));
+    EXPECT_TRUE(is_error(cli().Get("/tasks/abc"), 400, "integer"));
 }

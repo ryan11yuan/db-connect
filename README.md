@@ -33,3 +33,5 @@ if the table is empty, so restarting never duplicates them.
 |--------|-----------|----------------------------------|
 | GET    | `/`       | API name, version and endpoints  |
 | GET    | `/health` | Health check: `{"status": "ok"}` |
+| GET    | `/tasks`      | All tasks (`SELECT * FROM tasks`)                        |
+| GET    | `/tasks/{id}` | One task (`SELECT … WHERE id = ?`); 404 `{"error": "Task <id> not found"}`, 400 for a non-integer id |
