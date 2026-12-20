@@ -1,0 +1,46 @@
+#include "sqlite_task_repository.hpp"
+
+namespace {
+
+// ---------------------------------------------------------------------------
+// SQL. Every statement is a fixed string; values are always bound with
+// bind_*(), never pasted into the SQL text.
+// ---------------------------------------------------------------------------
+
+constexpr const char* kCreateTable = R"SQL(
+CREATE TABLE IF NOT EXISTS tasks (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  title TEXT NOT NULL,
+  done INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+)SQL";
+
+constexpr const char* kInsertExample = "INSERT INTO tasks (title, done) VALUES (?1, ?2)";
+
+constexpr const char* kCount = "SELECT COUNT(*) FROM tasks";
+
+}  // namespace
+
+SqliteTaskRepository::SqliteTaskRepository(const std::string& path) : db_(path) {
+    db_.set_busy_timeout(kBusyTimeoutMs);
+    db_.exec("PRAGMA journal_mode = WAL");
+    db_.exec("PRAGMA synchronous = NORMAL");  // safe with WAL: a power cut can lose the last commit, never corrupt
+    db_.exec(kCreateTable);
+
+    // IMMEDIATE takes the write lock before counting, so two servers starting
+    // at the same time can't both see an empty table and both insert.
+    sqlite::Transaction tx(db_, sqlite::Transaction::Mode::Immediate);
+    auto count = db_.prepare(kCount);
+    count.step();
+    if (count.column_int64(0) == 0) insert_example_tasks();
+    tx.commit();
+}
+
+void SqliteTaskRepository::insert_example_tasks() {
+    for (const auto& example : kExampleTasks) {
+        auto stmt = db_.prepare(kInsertExample);
+        stmt.bind_text(1, example.title).bind_int64(2, example.done ? 1 : 0).run();
+    }
+}
