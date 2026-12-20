@@ -1,0 +1,26 @@
+# CMake build output
+build/
+cmake-build-*/
+out/
+CMakeCache.txt
+CMakeFiles/
+Testing/
+compile_commands.json
+
+# Compiled objects / binaries
+*.o
+*.a
+*.so
+*.exe
+
+# Editors / OS
+.vscode/
+.idea/
+*.swp
+.DS_Store
+
+# SQLite database (created at runtime; see DB_PATH)
+tasks.db
+tasks.db-wal
+tasks.db-shm
+tasks.db-journal
