@@ -27,6 +27,7 @@ public:
 
     virtual std::vector<Task> list() const = 0;  // all tasks, by id
     virtual std::optional<Task> get(long long id) const = 0;
+    virtual Task create(const std::string& title) = 0;
 };
 
 struct ExampleTask {

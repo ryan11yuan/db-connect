@@ -23,6 +23,7 @@ public:
 
     std::vector<Task> list() const override;
     std::optional<Task> get(long long id) const override;
+    Task create(const std::string& title) override;
 
 private:
     void insert_example_tasks();

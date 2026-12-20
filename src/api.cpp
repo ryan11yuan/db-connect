@@ -1,10 +1,12 @@
 #include "api.hpp"
 
+#include <cctype>
 #include <exception>
 #include <iostream>
 #include <optional>
 #include <regex>
 #include <string>
+#include <string_view>
 
 #include <nlohmann/json.hpp>
 
@@ -32,6 +34,13 @@ std::string not_found_message(const std::string& id) { return "Task " + id + " n
 // std::nullopt on failure, so handlers can simply `if (!x) return;`.
 // ---------------------------------------------------------------------------
 
+std::string trim(std::string_view s) {
+    const auto is_space = [](unsigned char c) { return std::isspace(c) != 0; };
+    while (!s.empty() && is_space(s.front())) s.remove_prefix(1);
+    while (!s.empty() && is_space(s.back())) s.remove_suffix(1);
+    return std::string(s);
+}
+
 // The {id} path segment: 400 if it is not an integer, 404 if it is an integer
 // too large to be any task's id.
 std::optional<long long> parse_task_id(const httplib::Request& req, httplib::Response& res) {
@@ -47,6 +56,36 @@ std::optional<long long> parse_task_id(const httplib::Request& req, httplib::Res
         send_error(res, 404, not_found_message(raw));
         return std::nullopt;
     }
+}
+
+std::optional<json> parse_json_object(const httplib::Request& req, httplib::Response& res) {
+    if (trim(req.body).empty()) {
+        send_error(res, 400, "Request body is required");
+        return std::nullopt;
+    }
+    json body = json::parse(req.body, nullptr, /*allow_exceptions=*/false);
+    if (body.is_discarded()) {
+        send_error(res, 400, "Request body must be valid JSON");
+        return std::nullopt;
+    }
+    if (!body.is_object()) {
+        send_error(res, 400, "Request body must be a JSON object");
+        return std::nullopt;
+    }
+    return body;
+}
+
+std::optional<std::string> parse_title(const json& value, httplib::Response& res) {
+    if (!value.is_string()) {
+        send_error(res, 400, "Field 'title' must be a string");
+        return std::nullopt;
+    }
+    std::string title = trim(value.get<std::string>());
+    if (title.empty()) {
+        send_error(res, 400, "Field 'title' must not be empty");
+        return std::nullopt;
+    }
+    return title;
 }
 
 }  // namespace
@@ -76,6 +115,19 @@ void register_routes(httplib::Server& server, TaskRepository& store) {
         auto task = store.get(*id);
         if (!task) return send_error(res, 404, not_found_message(std::to_string(*id)));
         send_json(res, 200, *task);
+    });
+
+    server.Post("/tasks", [&store](const httplib::Request& req, httplib::Response& res) {
+        auto body = parse_json_object(req, res);
+        if (!body) return;
+        auto it = body->find("title");
+        if (it == body->end()) return send_error(res, 400, "Field 'title' is required");
+        auto title = parse_title(*it, res);
+        if (!title) return;
+
+        Task task = store.create(*title);
+        res.set_header("Location", "/tasks/" + std::to_string(task.id));
+        send_json(res, 201, task);
     });
 
     // --- Errors: every 4xx/5xx response carries a JSON {"error": ...} body ---

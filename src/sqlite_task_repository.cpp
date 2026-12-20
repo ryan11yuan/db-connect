@@ -24,6 +24,8 @@ constexpr const char* kSelectAll = "SELECT " TASK_COLUMNS " FROM tasks ORDER BY 
 
 constexpr const char* kSelectById = "SELECT " TASK_COLUMNS " FROM tasks WHERE id = ?1";
 
+constexpr const char* kInsert = "INSERT INTO tasks (title) VALUES (?1) RETURNING " TASK_COLUMNS;
+
 constexpr const char* kInsertExample = "INSERT INTO tasks (title, done) VALUES (?1, ?2)";
 
 constexpr const char* kCount = "SELECT COUNT(*) FROM tasks";
@@ -76,4 +78,14 @@ std::optional<Task> SqliteTaskRepository::get(long long id) const {
     stmt.bind_int64(1, id);
     if (!stmt.step()) return std::nullopt;
     return read_task(stmt);
+}
+
+Task SqliteTaskRepository::create(const std::string& title) {
+    std::lock_guard lock(mutex_);
+    auto stmt = db_.prepare(kInsert);
+    stmt.bind_text(1, title);
+    stmt.step();  // RETURNING always yields the inserted row
+    Task task = read_task(stmt);
+    stmt.run();
+    return task;
 }

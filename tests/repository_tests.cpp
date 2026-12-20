@@ -1,7 +1,9 @@
 // Storage-layer tests: SqliteTaskRepository against a real, temporary database file.
 
 #include <optional>
+#include <set>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include <gtest/gtest.h>
@@ -142,6 +144,78 @@ TEST_F(RepositoryTest, GetReturnsTheTaskOrNothing) {
     EXPECT_FALSE(repo.get(999).has_value());
     EXPECT_FALSE(repo.get(0).has_value());
     EXPECT_FALSE(repo.get(-1).has_value());
+}
+
+// ---------------------------------------------------------------------------
+// Create
+// ---------------------------------------------------------------------------
+
+TEST_F(RepositoryTest, CreateInsertsAndReturnsTheNewRow) {
+    SqliteTaskRepository repo(db.path());
+    Task created = repo.create("Learn SQLite");
+    EXPECT_EQ(created.id, 4);
+    EXPECT_EQ(created.title, "Learn SQLite");
+    EXPECT_FALSE(created.done);
+
+    auto fetched = repo.get(created.id);
+    ASSERT_TRUE(fetched.has_value());
+    EXPECT_EQ(fetched->title, "Learn SQLite");
+    EXPECT_EQ(repo.list().size(), 4u);
+    EXPECT_EQ(repo.create("Another").id, 5);
+}
+
+TEST_F(RepositoryTest, ValuesAreBoundNotConcatenated) {
+    SqliteTaskRepository repo(db.path());
+    const std::string evil = "x'); DROP TABLE tasks; --";
+    Task task = repo.create(evil);
+    EXPECT_EQ(repo.get(task.id)->title, evil);
+    EXPECT_EQ(repo.list().size(), 4u);
+}
+
+// ---------------------------------------------------------------------------
+// Persistence
+// ---------------------------------------------------------------------------
+
+TEST_F(RepositoryTest, DataSurvivesCloseAndReopen) {
+    {
+        SqliteTaskRepository repo(db.path());
+        repo.create("Persist me");
+        repo.create("Me too");
+    }  // connection closed here
+
+    SqliteTaskRepository reopened(db.path());
+    EXPECT_EQ(ids_of(reopened.list()), (std::vector<long long>{1, 2, 3, 4, 5}));
+    EXPECT_EQ(reopened.get(4)->title, "Persist me");
+    EXPECT_EQ(reopened.get(5)->title, "Me too");
+}
+
+// ---------------------------------------------------------------------------
+// Thread safety
+// ---------------------------------------------------------------------------
+
+TEST_F(RepositoryTest, ConcurrentWritesFromManyThreads) {
+    SqliteTaskRepository repo(db.path());
+    constexpr int kThreads = 8;
+    constexpr int kPerThread = 25;
+
+    std::vector<std::thread> threads;
+    std::vector<std::vector<long long>> ids(kThreads);
+    for (int t = 0; t < kThreads; ++t) {
+        threads.emplace_back([&, t] {
+            for (int i = 0; i < kPerThread; ++i) {
+                Task task = repo.create("t" + std::to_string(t) + "-" + std::to_string(i));
+                ids[t].push_back(task.id);
+                repo.get(task.id);
+                repo.list();
+            }
+        });
+    }
+    for (auto& thread : threads) thread.join();
+
+    std::set<long long> unique;
+    for (const auto& v : ids) unique.insert(v.begin(), v.end());
+    EXPECT_EQ(unique.size(), static_cast<std::size_t>(kThreads * kPerThread));
+    EXPECT_EQ(repo.list().size(), static_cast<std::size_t>(3 + kThreads * kPerThread));
 }
 
 TEST_F(RepositoryTest, OpeningAnUnwritablePathThrows) {

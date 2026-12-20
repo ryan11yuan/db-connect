@@ -2,6 +2,13 @@
 // database file, started in-process on a random port and driven over HTTP with
 // cpp-httplib's client.
 
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <sys/time.h>
+#include <unistd.h>
+
+#include <cstdint>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -19,6 +26,8 @@
 using json = nlohmann::json;
 
 namespace {
+
+constexpr const char* kJson = "application/json";
 
 json body_of(const httplib::Result& res) { return json::parse(res->body, nullptr, false); }
 
@@ -88,9 +97,37 @@ protected:
 
     httplib::Client& cli() { return server_->client(); }
 
+    // Stops the server and closes the database, then starts a fresh server on the same file.
+    void restart_server() {
+        server_.reset();
+        server_ = std::make_unique<RunningServer>(db_.path());
+    }
+
     TempDatabase db_;
     std::unique_ptr<RunningServer> server_;
 };
+
+// Sends a raw HTTP request (no Content-Length, like `curl -X POST` without -d)
+// and returns the status line, or "" if no reply arrived within 2 seconds.
+std::string raw_request_status_line(int port, const std::string& request) {
+    int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return "";
+    timeval timeout{2, 0};
+    ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(static_cast<uint16_t>(port));
+    ::inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+    std::string reply;
+    if (::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0 &&
+        ::send(fd, request.data(), request.size(), 0) == static_cast<ssize_t>(request.size())) {
+        char buf[512];
+        ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
+        if (n > 0) reply.assign(buf, static_cast<std::size_t>(n));
+    }
+    ::close(fd);
+    return reply.substr(0, reply.find("\r\n"));
+}
 
 }  // namespace
 
@@ -147,4 +184,71 @@ TEST_F(ApiTest, GetTask) {
     EXPECT_TRUE(is_error(cli().Get("/tasks/999"), 404, "Task 999 not found"));
     EXPECT_TRUE(is_error(cli().Get("/tasks/99999999999999999999999"), 404, "not found"));
     EXPECT_TRUE(is_error(cli().Get("/tasks/abc"), 400, "integer"));
+}
+
+// ---------------------------------------------------------------------------
+// Create
+// ---------------------------------------------------------------------------
+
+TEST_F(ApiTest, CreateTask) {
+    auto res = cli().Post("/tasks", R"({"title": "Read a book"})", kJson);
+    ASSERT_TRUE(res);
+    ASSERT_EQ(res->status, 201);
+    json task = body_of(res);
+    EXPECT_EQ(task, json::parse(R"({"id":4,"title":"Read a book","done":false})"));
+    EXPECT_EQ(res->get_header_value("Location"), "/tasks/4");
+
+    auto fetched = cli().Get("/tasks/4");
+    ASSERT_TRUE(fetched);
+    EXPECT_EQ(fetched->status, 200);
+    EXPECT_EQ(body_of(fetched), task);
+
+    // Extra fields (including "done") are ignored on create: new tasks start open.
+    auto res2 = cli().Post("/tasks", R"({"title": "  Trimmed  ", "done": true})", kJson);
+    ASSERT_TRUE(res2);
+    EXPECT_EQ(res2->status, 201);
+    EXPECT_EQ(body_of(res2), json::parse(R"({"id":5,"title":"Trimmed","done":false})"));
+}
+
+TEST_F(ApiTest, CreateTaskValidation) {
+    EXPECT_TRUE(is_error(cli().Post("/tasks", "", kJson), 400, "required"));
+    EXPECT_TRUE(is_error(cli().Post("/tasks", "{not json", kJson), 400, "valid JSON"));
+    EXPECT_TRUE(is_error(cli().Post("/tasks", R"(["title"])", kJson), 400, "object"));
+    EXPECT_TRUE(is_error(cli().Post("/tasks", "{}", kJson), 400, "'title' is required"));
+    EXPECT_TRUE(is_error(cli().Post("/tasks", R"({"name": "x"})", kJson), 400, "'title' is required"));
+    EXPECT_TRUE(is_error(cli().Post("/tasks", R"({"title": ""})", kJson), 400, "empty"));
+    EXPECT_TRUE(is_error(cli().Post("/tasks", R"({"title": "   "})", kJson), 400, "empty"));
+    EXPECT_TRUE(is_error(cli().Post("/tasks", R"({"title": 42})", kJson), 400, "string"));
+    EXPECT_TRUE(is_error(cli().Post("/tasks", R"({"title": null})", kJson), 400, "string"));
+    EXPECT_TRUE(is_error(cli().Post("/tasks", R"({"title": ["a"]})", kJson), 400, "string"));
+
+    auto list = cli().Get("/tasks");
+    ASSERT_TRUE(list);
+    EXPECT_EQ(body_of(list).size(), 3u);  // nothing was inserted
+}
+
+TEST_F(ApiTest, BodylessPostAnswersImmediately) {
+    const int port = server_->port();
+    EXPECT_EQ(raw_request_status_line(port, "POST /tasks HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"),
+              "HTTP/1.1 400 Bad Request");
+}
+
+// ---------------------------------------------------------------------------
+// Persistence
+// ---------------------------------------------------------------------------
+
+TEST_F(ApiTest, TasksSurviveServerRestart) {
+    auto a = cli().Post("/tasks", R"({"title": "Survives restarts"})", kJson);
+    auto b = cli().Post("/tasks", R"({"title": "Me too"})", kJson);
+    ASSERT_TRUE(a && b);
+    auto before = cli().Get("/tasks");
+    ASSERT_TRUE(before);
+
+    restart_server();
+
+    auto after = cli().Get("/tasks");
+    ASSERT_TRUE(after);
+    EXPECT_EQ(body_of(after), body_of(before));
+    EXPECT_EQ(ids_of(body_of(after)), (Ids{1, 2, 3, 4, 5}));
+    EXPECT_EQ(body_of(cli().Get("/tasks/4"))["title"], "Survives restarts");
 }
