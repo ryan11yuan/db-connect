@@ -1,18 +1,43 @@
 #include "api.hpp"
 
+#include <algorithm>
 #include <cctype>
 #include <exception>
 #include <iostream>
+#include <limits>
 #include <optional>
 #include <regex>
 #include <string>
 #include <string_view>
+#include <utility>
 
 #include <nlohmann/json.hpp>
+
+#include "openapi_json.hpp"  // generated from openapi.json by CMake
 
 using json = nlohmann::ordered_json;
 
 namespace {
+
+constexpr const char* kDocsHtml = R"HTML(<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Task API - Swagger UI</title>
+  <link rel="stylesheet" href="https://unpkg.com/swagger-ui-dist@5/swagger-ui.css">
+</head>
+<body>
+  <div id="swagger-ui"></div>
+  <script src="https://unpkg.com/swagger-ui-dist@5/swagger-ui-bundle.js" crossorigin></script>
+  <script>
+    window.onload = () => {
+      window.ui = SwaggerUIBundle({ url: "/openapi.json", dom_id: "#swagger-ui" });
+    };
+  </script>
+</body>
+</html>
+)HTML";
 
 // ---------------------------------------------------------------------------
 // Response helpers
@@ -39,6 +64,12 @@ std::string trim(std::string_view s) {
     while (!s.empty() && is_space(s.front())) s.remove_prefix(1);
     while (!s.empty() && is_space(s.back())) s.remove_suffix(1);
     return std::string(s);
+}
+
+std::string to_lower(std::string s) {
+    std::transform(s.begin(), s.end(), s.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    return s;
 }
 
 // The {id} path segment: 400 if it is not an integer, 404 if it is an integer
@@ -88,6 +119,84 @@ std::optional<std::string> parse_title(const json& value, httplib::Response& res
     return title;
 }
 
+std::optional<std::size_t> parse_non_negative(const httplib::Request& req, const char* name,
+                                              httplib::Response& res) {
+    static const std::regex digits(R"(\d+)");
+    const std::string raw = req.get_param_value(name);
+    if (!std::regex_match(raw, digits)) {
+        send_error(res, 400, std::string("Query parameter '") + name + "' must be a non-negative integer");
+        return std::nullopt;
+    }
+    try {
+        return static_cast<std::size_t>(std::stoull(raw));
+    } catch (const std::out_of_range&) {
+        return std::numeric_limits<std::size_t>::max();
+    }
+}
+
+// ?sort=<field> ascending, ?sort=-<field> descending. Only the fields listed
+// here are accepted (the whitelist); anything else is a 400.
+std::optional<TaskSort> parse_sort(const std::string& raw, httplib::Response& res) {
+    static const std::pair<std::string_view, SortField> kFields[] = {
+        {"id", SortField::Id},
+        {"title", SortField::Title},
+        {"done", SortField::Done},
+        {"created_at", SortField::CreatedAt},
+        {"updated_at", SortField::UpdatedAt},
+    };
+    std::string_view name = raw;
+    TaskSort sort;
+    if (!name.empty() && name.front() == '-') {
+        sort.descending = true;
+        name.remove_prefix(1);
+    }
+    for (const auto& [field_name, field] : kFields) {
+        if (name == field_name) {
+            sort.field = field;
+            return sort;
+        }
+    }
+    send_error(res, 400,
+               "Query parameter 'sort' must be one of id, title, done, created_at, updated_at "
+               "(prefix with '-' for descending)");
+    return std::nullopt;
+}
+
+std::optional<TaskQuery> parse_task_query(const httplib::Request& req, httplib::Response& res) {
+    TaskQuery query;
+    if (req.has_param("done")) {
+        const std::string value = to_lower(req.get_param_value("done"));
+        if (value == "true") {
+            query.done = true;
+        } else if (value == "false") {
+            query.done = false;
+        } else {
+            send_error(res, 400, "Query parameter 'done' must be 'true' or 'false'");
+            return std::nullopt;
+        }
+    }
+    if (req.has_param("search")) {
+        std::string search = trim(req.get_param_value("search"));
+        if (!search.empty()) query.search = std::move(search);
+    }
+    if (req.has_param("sort")) {
+        auto sort = parse_sort(req.get_param_value("sort"), res);
+        if (!sort) return std::nullopt;
+        query.sort = *sort;
+    }
+    if (req.has_param("limit")) {
+        auto limit = parse_non_negative(req, "limit", res);
+        if (!limit) return std::nullopt;
+        query.limit = *limit;
+    }
+    if (req.has_param("offset")) {
+        auto offset = parse_non_negative(req, "offset", res);
+        if (!offset) return std::nullopt;
+        query.offset = *offset;
+    }
+    return query;
+}
+
 }  // namespace
 
 void register_routes(httplib::Server& server, TaskRepository& store) {
@@ -103,10 +212,22 @@ void register_routes(httplib::Server& server, TaskRepository& store) {
         send_json(res, 200, json{{"status", "ok"}});
     });
 
+    server.Get("/openapi.json", [](const httplib::Request&, httplib::Response& res) {
+        res.set_content(kOpenApiJson, "application/json");
+    });
+
+    server.Get("/docs", [](const httplib::Request&, httplib::Response& res) {
+        res.set_content(kDocsHtml, "text/html; charset=utf-8");
+    });
+
     // --- Tasks ------------------------------------------------------------
 
-    server.Get("/tasks", [&store](const httplib::Request&, httplib::Response& res) {
-        send_json(res, 200, store.list());
+    server.Get("/tasks", [&store](const httplib::Request& req, httplib::Response& res) {
+        auto query = parse_task_query(req, res);
+        if (!query) return;
+        TaskPage page = store.list(*query);
+        res.set_header("X-Total-Count", std::to_string(page.total));
+        send_json(res, 200, page.items);
     });
 
     server.Get(kTaskPath, [&store](const httplib::Request& req, httplib::Response& res) {
@@ -167,6 +288,17 @@ void register_routes(httplib::Server& server, TaskRepository& store) {
         if (!id) return;
         if (!store.remove(*id)) return send_error(res, 404, not_found_message(std::to_string(*id)));
         res.status = 204;
+    });
+
+    // --- Extras -----------------------------------------------------------
+
+    server.Get("/stats", [&store](const httplib::Request&, httplib::Response& res) {
+        TaskStats s = store.stats();
+        send_json(res, 200, json{{"total", s.total}, {"done", s.done}, {"open", s.open}});
+    });
+
+    server.Post("/reset", [&store](const httplib::Request&, httplib::Response& res) {
+        send_json(res, 200, store.reset());
     });
 
     // --- Errors: every 4xx/5xx response carries a JSON {"error": ...} body ---

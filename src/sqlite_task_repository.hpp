@@ -21,15 +21,18 @@ public:
     // doesn't exist, and inserts the example tasks if the table is empty.
     explicit SqliteTaskRepository(const std::string& path);
 
-    std::vector<Task> list() const override;
+    TaskPage list(const TaskQuery& query = {}) const override;
     std::optional<Task> get(long long id) const override;
     Task create(const std::string& title) override;
     std::optional<Task> update(long long id, const std::optional<std::string>& title,
                                std::optional<bool> done) override;
     bool remove(long long id) override;
+    TaskStats stats() const override;
+    std::vector<Task> reset() override;
 
 private:
     void insert_example_tasks();
+    std::vector<Task> list_all_unlocked() const;
 
     mutable std::mutex mutex_;
     mutable sqlite::Database db_;

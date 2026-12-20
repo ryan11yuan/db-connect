@@ -38,6 +38,18 @@ if the table is empty, so restarting never duplicates them.
 | PUT    | `/tasks/{id}` | Update `title` and/or `done` (`UPDATE`, also sets `updated_at`); 200 with the task, 400 for an invalid or empty body, 404 for an unknown id |
 | DELETE | `/tasks/{id}` | Delete a task (`DELETE`); 204 with an empty body, 404 for an unknown id |
 | GET    | `/tasks/{id}` | One task (`SELECT … WHERE id = ?`); 404 `{"error": "Task <id> not found"}`, 400 for a non-integer id |
+| GET    | `/stats`      | `{"total", "done", "open"}` from one `SELECT COUNT(*) …` query |
+| POST   | `/reset`      | Delete everything and restore the 3 example tasks (ids 1–3) |
+| GET    | `/openapi.json` | OpenAPI 3.0 spec |
+| GET    | `/docs`       | Swagger UI |
+
+### Extras
+
+- `GET /tasks` takes `?search=` (`LIKE` with a bound parameter), `?done=true|false` (`WHERE`),
+  `?sort=title` (`ORDER BY`; only `id`, `title`, `done`, `created_at` and `updated_at` are allowed,
+  prefix `-` for descending), and `?limit=` / `?offset=` (`LIMIT` / `OFFSET`). The `X-Total-Count`
+  header holds the number of matching tasks before pagination. All of it is done in SQL.
+- Every task now includes `created_at` and `updated_at` (ISO 8601, UTC), set by the database.
 
 ## Exploring the database
 

@@ -73,7 +73,8 @@ int main() {
         server.stop();
     }).detach();
 
-    std::cout << "Task API listening on http://localhost:" << port << std::endl;
+    std::cout << "Task API listening on http://localhost:" << port << "  (Swagger UI: http://localhost:" << port
+              << "/docs)" << std::endl;
     server.listen_after_bind();
     return 0;
 }

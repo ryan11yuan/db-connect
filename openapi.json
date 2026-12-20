@@ -1,0 +1,305 @@
+{
+  "openapi": "3.0.3",
+  "info": {
+    "title": "Task API",
+    "version": "1.0",
+    "description": "A small CRUD API for a to-do list. Tasks are stored in a SQLite database file (DB_PATH, default ./tasks.db), so they survive restarts. POST /reset restores the 3 example tasks."
+  },
+  "servers": [{ "url": "/" }],
+  "tags": [
+    { "name": "tasks", "description": "Create, read, update and delete tasks" },
+    { "name": "extras", "description": "Statistics and resetting the example data" },
+    { "name": "meta", "description": "Service information" }
+  ],
+  "paths": {
+    "/": {
+      "get": {
+        "tags": ["meta"],
+        "summary": "API information",
+        "description": "Returns the API name, version and its resource endpoints.",
+        "operationId": "getRoot",
+        "responses": {
+          "200": {
+            "description": "API information",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiInfo" },
+                "example": { "name": "Task API", "version": "1.0", "endpoints": ["/tasks"] }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/health": {
+      "get": {
+        "tags": ["meta"],
+        "summary": "Health check",
+        "description": "Returns {\"status\": \"ok\"} when the server is up.",
+        "operationId": "getHealth",
+        "responses": {
+          "200": {
+            "description": "Server is healthy",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Health" },
+                "example": { "status": "ok" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/tasks": {
+      "get": {
+        "tags": ["tasks"],
+        "summary": "List tasks",
+        "description": "Returns all tasks, optionally filtered by done status and/or a case-insensitive title search, sorted (default: by id), then paginated with limit/offset. Filtering, sorting and pagination all happen in SQL (WHERE / LIKE / ORDER BY / LIMIT OFFSET). The X-Total-Count header holds the number of matching tasks before pagination.",
+        "operationId": "listTasks",
+        "parameters": [
+          { "name": "done", "in": "query", "required": false, "description": "Only return tasks with this done status.", "schema": { "type": "boolean" } },
+          { "name": "search", "in": "query", "required": false, "description": "Case-insensitive substring to look for in task titles (SQL LIKE; % and _ are matched literally).", "schema": { "type": "string" }, "example": "milk" },
+          { "name": "sort", "in": "query", "required": false, "description": "Column to sort by. Prefix with '-' for descending order, e.g. -created_at. Ties are broken by id. Title sorting ignores case.", "schema": { "type": "string", "enum": ["id", "-id", "title", "-title", "done", "-done", "created_at", "-created_at", "updated_at", "-updated_at"], "default": "id" } },
+          { "name": "limit", "in": "query", "required": false, "description": "Maximum number of tasks to return.", "schema": { "type": "integer", "minimum": 0 } },
+          { "name": "offset", "in": "query", "required": false, "description": "Number of matching tasks to skip.", "schema": { "type": "integer", "minimum": 0, "default": 0 } }
+        ],
+        "responses": {
+          "200": {
+            "description": "Array of tasks",
+            "headers": {
+              "X-Total-Count": { "description": "Number of tasks matching the filters, before pagination.", "schema": { "type": "integer" } }
+            },
+            "content": {
+              "application/json": {
+                "schema": { "type": "array", "items": { "$ref": "#/components/schemas/Task" } },
+                "example": [
+                  { "id": 1, "title": "Buy groceries", "done": false, "created_at": "2026-12-18T10:00:00Z", "updated_at": "2026-12-18T10:00:00Z" },
+                  { "id": 2, "title": "Write the project README", "done": true, "created_at": "2026-12-18T10:00:00Z", "updated_at": "2026-12-18T10:00:00Z" },
+                  { "id": 3, "title": "Walk the dog", "done": false, "created_at": "2026-12-18T10:00:00Z", "updated_at": "2026-12-18T10:00:00Z" }
+                ]
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" }
+        }
+      },
+      "post": {
+        "tags": ["tasks"],
+        "summary": "Create a task",
+        "description": "Inserts a task with done=false and returns the stored row. Ids come from SQLite AUTOINCREMENT, so the id of a deleted task is never reused.",
+        "operationId": "createTask",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/TaskCreate" },
+              "example": { "title": "Read a book" }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "The created task",
+            "headers": {
+              "Location": { "description": "URL of the new task.", "schema": { "type": "string" } }
+            },
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Task" },
+                "example": { "id": 4, "title": "Read a book", "done": false, "created_at": "2026-12-18T10:07:00Z", "updated_at": "2026-12-18T10:07:00Z" }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" }
+        }
+      }
+    },
+    "/tasks/{id}": {
+      "parameters": [{ "$ref": "#/components/parameters/TaskId" }],
+      "get": {
+        "tags": ["tasks"],
+        "summary": "Get a task",
+        "description": "Returns the task with the given id.",
+        "operationId": "getTask",
+        "responses": {
+          "200": {
+            "description": "The task",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Task" },
+                "example": { "id": 1, "title": "Buy groceries", "done": false, "created_at": "2026-12-18T10:00:00Z", "updated_at": "2026-12-18T10:00:00Z" }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "404": { "$ref": "#/components/responses/NotFound" }
+        }
+      },
+      "put": {
+        "tags": ["tasks"],
+        "summary": "Update a task",
+        "description": "Updates the title and/or done status of a task. At least one field is required; other fields are rejected.",
+        "operationId": "updateTask",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/TaskUpdate" },
+              "example": { "title": "Buy groceries and bread", "done": true }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The updated task",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Task" },
+                "example": { "id": 1, "title": "Buy groceries and bread", "done": true, "created_at": "2026-12-18T10:00:00Z", "updated_at": "2026-12-18T10:05:00Z" }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "404": { "$ref": "#/components/responses/NotFound" }
+        }
+      },
+      "delete": {
+        "tags": ["tasks"],
+        "summary": "Delete a task",
+        "description": "Deletes the task with the given id. Returns an empty body.",
+        "operationId": "deleteTask",
+        "responses": {
+          "204": { "description": "Task deleted (empty body)" },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "404": { "$ref": "#/components/responses/NotFound" }
+        }
+      }
+    },
+    "/stats": {
+      "get": {
+        "tags": ["extras"],
+        "summary": "Task statistics",
+        "description": "Returns how many tasks there are in total, done and open (one SQL query using COUNT()).",
+        "operationId": "getStats",
+        "responses": {
+          "200": {
+            "description": "Task counts",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Stats" },
+                "example": { "total": 3, "done": 1, "open": 2 }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/reset": {
+      "post": {
+        "tags": ["extras"],
+        "summary": "Reset tasks",
+        "description": "Deletes every task and inserts the 3 example tasks again with ids 1, 2 and 3. Returns the restored list.",
+        "operationId": "resetTasks",
+        "responses": {
+          "200": {
+            "description": "The restored example tasks",
+            "content": {
+              "application/json": {
+                "schema": { "type": "array", "items": { "$ref": "#/components/schemas/Task" } }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "parameters": {
+      "TaskId": {
+        "name": "id",
+        "in": "path",
+        "required": true,
+        "description": "The task id.",
+        "schema": { "type": "integer", "format": "int64" },
+        "example": 1
+      }
+    },
+    "responses": {
+      "BadRequest": {
+        "description": "Invalid input (missing/empty/wrongly typed fields, invalid JSON, bad query parameter or non-integer id)",
+        "content": {
+          "application/json": {
+            "schema": { "$ref": "#/components/schemas/Error" },
+            "example": { "error": "Field 'title' is required" }
+          }
+        }
+      },
+      "NotFound": {
+        "description": "No task with this id",
+        "content": {
+          "application/json": {
+            "schema": { "$ref": "#/components/schemas/Error" },
+            "example": { "error": "Task 42 not found" }
+          }
+        }
+      }
+    },
+    "schemas": {
+      "Task": {
+        "type": "object",
+        "required": ["id", "title", "done", "created_at", "updated_at"],
+        "properties": {
+          "id": { "type": "integer", "format": "int64", "example": 1 },
+          "title": { "type": "string", "example": "Buy groceries" },
+          "done": { "type": "boolean", "example": false },
+          "created_at": { "type": "string", "format": "date-time", "readOnly": true, "description": "When the task was created (UTC, set by the database).", "example": "2026-12-18T10:00:00Z" },
+          "updated_at": { "type": "string", "format": "date-time", "readOnly": true, "description": "When the task was last changed with PUT (UTC, set by the database).", "example": "2026-12-18T10:05:00Z" }
+        }
+      },
+      "TaskCreate": {
+        "type": "object",
+        "required": ["title"],
+        "properties": {
+          "title": { "type": "string", "minLength": 1, "description": "Must be a non-empty string (leading/trailing whitespace is trimmed)." }
+        }
+      },
+      "TaskUpdate": {
+        "type": "object",
+        "minProperties": 1,
+        "additionalProperties": false,
+        "properties": {
+          "title": { "type": "string", "minLength": 1, "description": "New non-empty title." },
+          "done": { "type": "boolean", "description": "New done status." }
+        }
+      },
+      "Stats": {
+        "type": "object",
+        "required": ["total", "done", "open"],
+        "properties": {
+          "total": { "type": "integer" },
+          "done": { "type": "integer" },
+          "open": { "type": "integer" }
+        }
+      },
+      "ApiInfo": {
+        "type": "object",
+        "required": ["name", "version", "endpoints"],
+        "properties": {
+          "name": { "type": "string" },
+          "version": { "type": "string" },
+          "endpoints": { "type": "array", "items": { "type": "string" } }
+        }
+      },
+      "Health": {
+        "type": "object",
+        "required": ["status"],
+        "properties": { "status": { "type": "string" } }
+      },
+      "Error": {
+        "type": "object",
+        "required": ["error"],
+        "properties": { "error": { "type": "string", "description": "Human-readable error message." } }
+      }
+    }
+  }
+}
