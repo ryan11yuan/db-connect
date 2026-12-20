@@ -38,3 +38,25 @@ if the table is empty, so restarting never duplicates them.
 | PUT    | `/tasks/{id}` | Update `title` and/or `done` (`UPDATE`, also sets `updated_at`); 200 with the task, 400 for an invalid or empty body, 404 for an unknown id |
 | DELETE | `/tasks/{id}` | Delete a task (`DELETE`); 204 with an empty body, 404 for an unknown id |
 | GET    | `/tasks/{id}` | One task (`SELECT … WHERE id = ?`); 404 `{"error": "Task <id> not found"}`, 400 for a non-integer id |
+
+## Exploring the database
+
+Open `tasks.db` with [DB Browser for SQLite](https://sqlitebrowser.org/) and go to
+**Browse Data → tasks**. The build also produces the `sqlite3` shell at `build/sqlite3`
+(for example `./build/sqlite3 tasks.db "SELECT * FROM tasks;"`).
+
+![The tasks table in DB Browser for SQLite](docs/db-browser.png)
+
+## Stage 4: SQL I ran
+
+I ran these in DB Browser's **Execute SQL** tab with the server running, and checked
+`GET /tasks` and `GET /stats` after each one. The table held 4 tasks at the start, 2 of them done.
+
+- `SELECT * FROM tasks;` returned the 4 rows. The API showed the same 4 tasks, unchanged, because a `SELECT` only reads.
+- `SELECT * FROM tasks WHERE done = 1;` returned the 2 done tasks, the same ones `GET /tasks?done=true` returns. The API was unchanged.
+- `SELECT COUNT(*) FROM tasks;` returned `4`, matching `"total": 4` in `GET /stats`. The API was unchanged.
+- `UPDATE tasks SET done = 1;` (then **Write Changes**): every task now came back with `"done": true`, and `/stats` showed `{"total":4,"done":4,"open":0}`. `updated_at` did not change, because only the API's `PUT` sets it and raw SQL bypasses that.
+- `DELETE FROM tasks WHERE done = 1;` (then **Write Changes**): `GET /tasks` returned `[]` and `/stats` showed `{"total":0,"done":0,"open":0}`.
+
+The API picked up every change right away, without a restart, because it reads the same file. Afterwards
+`POST /reset` put the 3 example tasks back, which is what the screenshot shows.
