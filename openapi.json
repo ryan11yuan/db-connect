@@ -3,7 +3,7 @@
   "info": {
     "title": "Task API",
     "version": "1.0",
-    "description": "A small CRUD API for a to-do list. Tasks are stored in a SQLite database file (DB_PATH, default ./tasks.db), so they survive restarts. POST /reset restores the 3 example tasks."
+    "description": "A small CRUD API for a to-do list. Tasks are stored in PostgreSQL (DATABASE_URL), so they survive restarts. POST /reset restores the 3 example tasks."
   },
   "servers": [{ "url": "/" }],
   "tags": [
@@ -86,7 +86,7 @@
       "post": {
         "tags": ["tasks"],
         "summary": "Create a task",
-        "description": "Inserts a task with done=false and returns the stored row. Ids come from SQLite AUTOINCREMENT, so the id of a deleted task is never reused.",
+        "description": "Inserts a task with done=false and returns the stored row. Ids come from a PostgreSQL IDENTITY column, so the id of a deleted task is never reused.",
         "operationId": "createTask",
         "requestBody": {
           "required": true,

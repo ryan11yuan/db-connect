@@ -1,150 +1,218 @@
-# Task API (SQLite edition)
+# Task API (PostgreSQL edition)
 
 A small REST API for a to-do list, written in **C++20** with
 [cpp-httplib](https://github.com/yhirose/cpp-httplib),
-[nlohmann/json](https://github.com/nlohmann/json) and **SQLite**, built with CMake.
+[nlohmann/json](https://github.com/nlohmann/json) and **PostgreSQL** (through libpq), built with CMake.
 
-**Compared with Assignment 1:** tasks are now stored in a SQLite database file instead of an
-in-memory list, so they survive restarts. The URLs, request bodies, status codes and error messages
-are the same as before. Each task now also has `created_at` and `updated_at` timestamps, and
-`GET /tasks` gained `?sort=`.
+**Compared with Assignment 2:** tasks are now stored in PostgreSQL running in Docker instead of a
+SQLite file, and `docker compose up` starts the app and the database together. The URLs, request
+bodies, responses, status codes and error messages are the same. Only the storage class behind
+them changed: see [Swapping SQLite for PostgreSQL](#swapping-sqlite-for-postgresql-what-changed).
 
 - Full CRUD on tasks (`id`, `title`, `done`, `created_at`, `updated_at`)
-- Stored in **SQLite** (`tasks.db`), with every query using a prepared statement and bound parameters
-- Search (`?search=`), filter (`?done=`), sort (`?sort=`), pagination (`?limit=&offset=`), `/stats` and `/reset`, all done in SQL
+- Stored in **PostgreSQL 17** in Docker, in a named volume, so data survives restarts
+- Connection settings in **`.env`** (gitignored); **`.env.example`** is the committed template
+- The table is created by one SQL file, [`db/init.sql`](db/init.sql)
+- Search, filter, sort, pagination, `/stats` and `/reset`, all done in SQL with bound parameters
 - Interactive **Swagger UI** at [`/docs`](http://localhost:8000/docs), backed by the OpenAPI 3.0 spec at [`/openapi.json`](http://localhost:8000/openapi.json)
 - Every error is JSON: `{"error": "..."}`
 
-## Why SQLite
+## Quick start: the whole stack with one command
 
-SQLite stores the whole database in one ordinary file and runs inside the server process, so
-there is no database server to install, configure or keep running. CMake downloads the official
-amalgamation (`sqlite3.c`) and builds it into the binary, so a fresh clone works without
-installing anything. It is still a real SQL database: transactions, durability after a crash or
-power cut, indexes and the full SQL language. That is more than a small single-server API like this
-one needs. The storage code is behind a `TaskRepository` interface, so moving to PostgreSQL later
-only means writing one new class.
-
-## Install and run
-
-**Requirements:** Linux or WSL with `gcc`/`g++` (C++20), `cmake` ≥ 3.20, `make`, and an internet
-connection for the first build. CMake downloads every dependency itself (cpp-httplib, nlohmann/json,
-SQLite, GoogleTest), each pinned to a version and checked by hash.
+**Requirements:** Docker with Compose v2. On Windows/WSL that is Docker Desktop with
+*Settings → Resources → WSL integration* turned on for your distro.
 
 ```bash
-sudo apt install -y build-essential cmake   # once, if you don't have them
+cp .env.example .env          # once; then change POSTGRES_PASSWORD in .env
+docker compose up --build
 ```
 
-**Start it (one command):**
+This builds the app image (which also runs the test suite), starts PostgreSQL, waits until it
+accepts connections, then starts the app on **http://localhost:8000**. Open
+**http://localhost:8000/docs** for Swagger UI. Stop it with `Ctrl+C`, or with `docker compose down`
+if you started it with `-d`.
 
-```bash
-./run.sh
-```
+| Command                         | What happens to the data                                   |
+|---------------------------------|------------------------------------------------------------|
+| `docker compose restart`        | Kept                                                       |
+| `docker compose down` then `up` | Kept: containers are deleted, the `pgdata` volume is not   |
+| `docker compose up --build`     | Kept: rebuilding the app image doesn't touch the database  |
+| `docker compose down -v`        | **Deleted**: `-v` removes the volume. Use it to start over |
 
-This configures, builds and starts the server on **http://localhost:8000**. On first start it
-creates `tasks.db` with 3 example tasks. Open **http://localhost:8000/docs** for Swagger UI. Stop it with `Ctrl+C`.
+### What `docker-compose.yml` runs
 
-### Or with Docker
+| Service | Image                     | Notes |
+|---------|---------------------------|-------|
+| `db`    | `postgres:17`             | Data in the named volume `pgdata`. `./db` is mounted at `/docker-entrypoint-initdb.d`, so `init.sql` creates the table on the first start. Published on `127.0.0.1:5432` only. Healthcheck: `pg_isready`. |
+| `app`   | built from `Dockerfile`   | Gets `DATABASE_URL=postgresql://…@db:5432/…` (inside the compose network the database host is `db`). Starts only once `db` is healthy. Port `8000`. |
 
-```bash
-docker build -t task-api .
-docker run -p 8000:8000 -v task-data:/data task-api
-```
+Both have `restart: unless-stopped`.
 
-The database is at `/data/tasks.db` inside the container. `/data` is the named volume `task-data`,
-so the tasks survive `docker restart`, `docker rm` and rebuilding the image. To look at the data:
-`docker exec -it <container> sqlite3 /data/tasks.db "SELECT * FROM tasks;"`.
-Building the image also runs the test suite, so a broken build never produces an image.
+## Configuration: `.env`
 
-### Configuration
+`.env` holds the real settings and is in `.gitignore`. [`.env.example`](.env.example) is the
+committed template with every variable and a placeholder password. docker compose reads `.env` by
+itself. `./run.sh` loads it too.
 
-| Env var   | Default      | Meaning                          |
-|-----------|--------------|----------------------------------|
-| `DB_PATH` | `./tasks.db` | SQLite database file             |
-| `PORT`    | `8000`       | Port to listen on                |
-| `HOST`    | `0.0.0.0`    | Address to bind                  |
+| Variable            | Used by                         | Example |
+|---------------------|---------------------------------|---------|
+| `POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_DB` | the `db` container (creates the user and database on first start), and the app's `DATABASE_URL` in compose | `tasks`, `change-me`, `tasks` |
+| `POSTGRES_PORT`     | port published on your machine  | `5432` |
+| `DATABASE_URL`      | the app when run **outside** docker (`./run.sh`) | `postgresql://tasks:change-me@localhost:5432/tasks` |
+| `TEST_DATABASE_URL` | the PostgreSQL tests            | `postgresql://tasks:change-me@localhost:5432/tasks_test` |
 
-## Where the data is stored
+The two URLs in `.env.example` are built from the `POSTGRES_*` values (`${POSTGRES_USER}` and so
+on), so the password only has to be changed in one place. A password with `@ : / % #` must be
+percent-encoded in a URL.
 
-By default the database is **`tasks.db` in the directory you start the server from**. `./run.sh`
-always starts from the project folder, so that means `tasks.db` in the project root. While the server is running you will
-also see `tasks.db-wal` and `tasks.db-shm` next to it. These are SQLite's write-ahead log files.
-Don't delete them while the server is running. All three files are in `.gitignore`.
+The app also reads `HOST` (default `0.0.0.0`) and `PORT` (default `8000`). On startup it logs where
+it connected, without the password: `Using PostgreSQL tasks@db:5432/tasks`.
 
-To use another location, set `DB_PATH`. Missing folders are created:
-
-```bash
-DB_PATH=/tmp/my-tasks.db ./run.sh
-DB_PATH=$HOME/data/tasks.db ./build/task_api
-```
-
-The server prints the full path at startup (`Using database /…/tasks.db`).
-
-**On startup** the server:
-
-1. Opens the file, creating it if it doesn't exist.
-2. Turns on WAL journal mode and a 5-second busy timeout.
-3. Runs `CREATE TABLE IF NOT EXISTS tasks (...)`.
-4. Inserts the 3 example tasks, but **only if the table is empty**. Restarting never duplicates them.
+## The schema: `db/init.sql`
 
 ```sql
 CREATE TABLE IF NOT EXISTS tasks (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  title TEXT NOT NULL,
-  done INTEGER NOT NULL DEFAULT 0,
-  created_at TEXT NOT NULL DEFAULT (datetime('now')),
-  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+  id          BIGINT      GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  title       TEXT        NOT NULL CHECK (btrim(title) <> ''),
+  done        BOOLEAN     NOT NULL DEFAULT FALSE,
+  created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at  TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 ```
 
-`done` is stored as `0`/`1` but returned as a JSON `true`/`false`. Timestamps are stored as SQLite
-`datetime('now')` values in UTC (`2026-12-18 10:00:00`) and returned in ISO 8601 format (`2026-12-18T10:00:00Z`).
+- The postgres image runs `init.sql` **once**, when the `pgdata` volume is new. After that the table
+  is in the volume. To run it by hand (it is safe to repeat):
+  `docker compose exec -T db psql -U tasks -d tasks < db/init.sql`.
+- If the table is missing, the app refuses to start with a message that says so, instead of
+  failing on the first request.
+- The app inserts the 3 example tasks on startup **only if the table is empty**, as the SQLite
+  version did. A table lock makes two apps that start at the same moment insert them only once.
+- `done` is a real `BOOLEAN` now (SQLite stored `0`/`1`). Timestamps are `TIMESTAMPTZ`, stored to the
+  microsecond and returned in the same ISO 8601 UTC format as before (`2026-12-18T10:00:00Z`).
 
-To start over from scratch, stop the server and delete `tasks.db*`. To restore the example
-tasks while it is running, call `POST /reset`.
+## Swapping SQLite for PostgreSQL: what changed
 
-## Looking at the database
+In Assignment 2 the HTTP layer (`api.cpp`) only knew the `TaskRepository` interface, never SQL. A3
+tests that design: I wrote one new class that implements the interface, and passed it to
+`register_routes` in place of the old one.
 
-### DB Browser for SQLite
-
-Open `tasks.db` with [DB Browser for SQLite](https://sqlitebrowser.org/) and go to
-**Browse Data → tasks**. WAL mode means you can keep DB Browser open while the server runs. If you
-edit data in DB Browser, click **Write Changes** before using the API. Until you do, DB Browser holds
-the write lock: the API's writes wait for it, then fail after 5 seconds with a 500 error, and the
-server can't start.
-
-![The tasks table in DB Browser for SQLite](docs/db-browser.png)
-
-### Stage 4: SQL I ran
-
-I ran these in DB Browser's **Execute SQL** tab with the server running, and checked
-`GET /tasks` and `GET /stats` after each one. The table held 4 tasks at the start, 2 of them done.
-
-- `SELECT * FROM tasks;` returned the 4 rows. The API showed the same 4 tasks, unchanged, because a `SELECT` only reads.
-- `SELECT * FROM tasks WHERE done = 1;` returned the 2 done tasks, the same ones `GET /tasks?done=true` returns. The API was unchanged.
-- `SELECT COUNT(*) FROM tasks;` returned `4`, matching `"total": 4` in `GET /stats`. The API was unchanged.
-- `UPDATE tasks SET done = 1;` (then **Write Changes**): every task now came back with `"done": true`, and `/stats` showed `{"total":4,"done":4,"open":0}`. `updated_at` did not change, because only the API's `PUT` sets it and raw SQL bypasses that.
-- `DELETE FROM tasks WHERE done = 1;` (then **Write Changes**): `GET /tasks` returned `[]` and `/stats` showed `{"total":0,"done":0,"open":0}`.
-
-The API picked up every change right away, without a restart, because it reads the same file. Afterwards
-`POST /reset` put the 3 example tasks back, which is what the screenshot shows.
-
-### Command line
-
-The build also produces the official `sqlite3` shell at `./build/sqlite3`, so nothing needs to be
-installed. A system `sqlite3` works the same way.
+**Unchanged:** `src/api.cpp`, `src/api.hpp`, `src/task_repository.hpp`, `src/task_repository.cpp`.
+That covers every route, all validation, the JSON output and the interface itself. You can check:
 
 ```bash
-./build/sqlite3 tasks.db "SELECT * FROM tasks;"
+git diff cd3b12b --stat -- src/api.cpp src/api.hpp src/task_repository.hpp src/task_repository.cpp
+# (no output: none of them changed since the Assignment 2 commit)
 ```
 
-Example queries:
+**New:**
 
-```sql
-SELECT * FROM tasks;                 -- every task
-SELECT * FROM tasks WHERE done = 1;  -- finished tasks
-SELECT COUNT(*) FROM tasks;          -- how many tasks there are
+| File | What it is |
+|------|------------|
+| `src/postgres_task_repository.*` | `PostgresTaskRepository`: the same 7 methods as `SqliteTaskRepository`, with the SQL written for PostgreSQL |
+| `src/postgres.*` | A small RAII wrapper around libpq (`Connection`, `Result`, `Transaction`), the PostgreSQL version of `sqlite.hpp` |
+| `db/init.sql` | The schema |
+| `docker-compose.yml`, `.env.example`, `scripts/prove-persistence.sh` | The stack, its settings, the persistence check |
+
+**Changed, to be honest about it:**
+
+- **`src/main.cpp`.** It now builds a `PostgresTaskRepository` from `DATABASE_URL` instead of a
+  `SqliteTaskRepository` from `DB_PATH`. This is the one place in the program that chooses the
+  storage, so it has to change. It also retries the connection for a few seconds while the
+  database starts.
+- **Build and packaging:** `CMakeLists.txt` (link libpq), `Dockerfile` (install libpq, no more
+  `/data` volume), `run.sh` (load `.env`), `.gitignore` (`.env`).
+- **`openapi.json`:** two descriptions mentioned SQLite. Only the text changed.
+- **`tests/api_tests.cpp`:** the test fixture now starts the server with either repository, so every
+  API test runs against both SQLite and PostgreSQL. The test bodies did not change.
+- `SqliteTaskRepository` is still in `src/` and still tested, but the server no longer uses it. My
+  Assignment 2 notes about it are in [docs/sqlite.md](docs/sqlite.md).
+
+**SQL that had to be translated** (all inside `postgres_task_repository.cpp`):
+
+| What | SQLite | PostgreSQL |
+|------|--------|------------|
+| Parameters | `?1`, `?2` | `$1`, `$2` (sent separately from the SQL by `PQexecParams`) |
+| New ids, never reused | `INTEGER PRIMARY KEY AUTOINCREMENT` | `BIGINT GENERATED ALWAYS AS IDENTITY` |
+| Case-insensitive search | `title LIKE ? ESCAPE '\'` | `title ILIKE $2 ESCAPE '\'` |
+| Case-insensitive title sort | `title COLLATE NOCASE` | `lower(title) COLLATE "C"` |
+| "No limit" | `LIMIT -1` | `LIMIT NULL` |
+| Reset ids to 1 | `DELETE FROM sqlite_sequence …` | `TRUNCATE tasks RESTART IDENTITY` |
+| Timestamp format | `strftime('%Y-%m-%dT%H:%M:%SZ', …)` | `to_char(… AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"')` |
+| Count and page from one snapshot | a read transaction | a `REPEATABLE READ, READ ONLY` transaction |
+
+There are two small differences you can see from outside. `?search=` and `?sort=title` now ignore
+case for non-ASCII letters too (SQLite only did that for A–Z). Sorting by `created_at` now orders tasks
+created within the same second by when they were really created, not by id.
+
+## Proving persistence
+
+`./scripts/prove-persistence.sh` runs the whole check and fails loudly if anything is lost:
+
+1. `docker compose up -d --build --wait` starts the stack.
+2. `POST /tasks` creates a task with a unique, timestamped title.
+3. `docker compose restart app db` restarts **both** containers. Then `GET /tasks/{id}` must return the same task.
+4. `docker compose down` **deletes both containers**, keeping the volume, and `docker compose up -d` creates new ones. Then `GET /tasks/{id}` must still return it.
+5. The row is also read straight from PostgreSQL with `psql`, and the script shows the `pgdata` volume that holds it.
+
+**My run:**
+
+<!-- TODO: run ./scripts/prove-persistence.sh and paste its output here -->
+
+```text
+(output of ./scripts/prove-persistence.sh goes here)
 ```
+
+The automated tests check the same thing without Docker: `PostgresRepositoryTest.DataSurvivesCloseAndReopen`
+(close and reopen the connection, including the id sequence) and `Storage/ApiTest.TasksSurviveServerRestart/Postgres`
+(stop the HTTP server and start a new one on the same database).
+
+**Restarting only the database** (`docker compose restart db`) does not break the running app. Before
+each query the repository checks whether PostgreSQL closed the connection, and reconnects if it did.
+`PostgresRepositoryTest.ReconnectsAfterTheServerDropsTheConnection` tests this.
+
+## Looking at the data
+
+```bash
+docker compose exec db psql -U tasks -d tasks
+```
+
+```console
+tasks=# SELECT * FROM tasks;
+ id |          title           | done |          created_at           |          updated_at
+----+--------------------------+------+-------------------------------+-------------------------------
+  1 | Buy groceries            | f    | 2026-12-20 04:30:12.766906+00 | 2026-12-20 04:30:12.766906+00
+  2 | Write the project README | t    | 2026-12-20 04:30:12.766906+00 | 2026-12-20 04:30:12.766906+00
+  3 | Walk the dog             | f    | 2026-12-20 04:30:12.766906+00 | 2026-12-20 04:30:12.766906+00
+  4 | Buy milk                 | t    | 2026-12-20 04:30:12.781533+00 | 2026-12-20 04:30:12.78696+00
+(4 rows)
+```
+
+Other useful commands inside `psql`: `\d tasks` shows the table, and `\q` quits. A GUI client (DBeaver,
+pgAdmin, TablePlus) can connect to `localhost:5432` with the user and password from `.env`.
+
+## Running PostgreSQL or the app on their own
+
+**Just PostgreSQL, with `docker run`:** this is what the `db` service does, by hand.
+
+```bash
+docker run -d --name task-db \
+  -e POSTGRES_USER=tasks -e POSTGRES_PASSWORD=change-me -e POSTGRES_DB=tasks \
+  -p 127.0.0.1:5432:5432 \
+  -v task-pgdata:/var/lib/postgresql/data \
+  postgres:17
+docker exec -i task-db psql -U tasks -d tasks < db/init.sql   # create the table
+```
+
+**The app outside docker** (for development, against the compose database or the one above):
+
+```bash
+sudo apt install -y build-essential cmake libpq-dev   # once
+docker compose up -d db                               # if you use the compose database
+./run.sh                                              # loads .env, builds, starts on :8000
+```
+
+CMake downloads every other dependency itself (cpp-httplib, nlohmann/json, SQLite, GoogleTest),
+each pinned to a version and checked by hash. libpq comes from the system (`libpq-dev`).
 
 ## Endpoints
 
@@ -153,23 +221,24 @@ SELECT COUNT(*) FROM tasks;          -- how many tasks there are
 | GET    | `/`           | API name, version and endpoints                                | –                                    | 200                     |
 | GET    | `/health`     | Health check: `{"status": "ok"}`                               | –                                    | 200                     |
 | GET    | `/tasks`      | List tasks. Optional `done`, `search`, `sort`, `limit`, `offset` | `SELECT … WHERE … ORDER BY … LIMIT … OFFSET …` | 200, 400 (bad query param) |
-| GET    | `/tasks/{id}` | Get one task                                                   | `SELECT … WHERE id = ?`              | 200, 400 (non-integer id), 404 |
+| GET    | `/tasks/{id}` | Get one task                                                   | `SELECT … WHERE id = $1`             | 200, 400 (non-integer id), 404 |
 | POST   | `/tasks`      | Create a task from `{"title": "..."}` (`done=false`)           | `INSERT … RETURNING …`               | 201, 400                |
-| PUT    | `/tasks/{id}` | Update `title` and/or `done`; sets `updated_at`                | `UPDATE … WHERE id = ? RETURNING …`  | 200, 400, 404           |
-| DELETE | `/tasks/{id}` | Delete a task (empty response body)                            | `DELETE … WHERE id = ?`              | 204, 400 (non-integer id), 404 |
+| PUT    | `/tasks/{id}` | Update `title` and/or `done`; sets `updated_at`                | `UPDATE … WHERE id = $3 RETURNING …` | 200, 400, 404           |
+| DELETE | `/tasks/{id}` | Delete a task (empty response body)                            | `DELETE … WHERE id = $1`             | 204, 400 (non-integer id), 404 |
 | GET    | `/stats`      | Counts: `{"total": n, "done": n, "open": n}`                   | one `SELECT COUNT(*) …`              | 200                     |
-| POST   | `/reset`      | Delete everything and restore the 3 example tasks (ids 1–3)    | `DELETE` + `INSERT` in one transaction | 200                   |
+| POST   | `/reset`      | Delete everything and restore the 3 example tasks (ids 1–3)    | `TRUNCATE … RESTART IDENTITY` + `INSERT` in one transaction | 200 |
 | GET    | `/openapi.json` | OpenAPI 3.0 spec                                             | –                                    | 200                     |
 | GET    | `/docs`       | Swagger UI                                                     | –                                    | 200                     |
 
-**Validation rules** (unchanged from Assignment 1)
+If the database is unreachable, a request gets a JSON **500**, and the error goes to the server log.
+
+**Validation rules** (unchanged since Assignment 1)
 
 - `POST /tasks` returns **400** if the body is missing or isn't a JSON object, or if `title` is missing, not a string, or empty (whitespace only also counts as empty). Titles are trimmed.
 - `PUT /tasks/{id}` returns **400** if the body is missing, `{}`, or not a JSON object; if `title` is empty or not a string; if `done` is not a boolean; or if the body has any field other than `title`/`done`. Nothing is changed when validation fails.
 - An unknown id returns **404** `{"error": "Task <id> not found"}`.
 
-**Ids** come from `AUTOINCREMENT`: the id of a deleted task is never reused. In Assignment 1,
-deleting the newest task and creating a new one gave the new task the same id. `POST /reset`
+**Ids** come from an `IDENTITY` column: the id of a deleted task is never reused. `POST /reset`
 starts the numbering at 1 again.
 
 **Query parameters for `GET /tasks`.** Filters are applied first, then sorting, then pagination.
@@ -178,11 +247,11 @@ response header holds the number of matching tasks before pagination.
 
 | Param    | Example           | Meaning                                                    | SQL |
 |----------|-------------------|------------------------------------------------------------|-----|
-| `done`   | `?done=true`      | Only done (`true`) or open (`false`) tasks                 | `WHERE done = ?` |
-| `search` | `?search=milk`    | Case-insensitive title substring (`%` and `_` match literally) | `WHERE title LIKE ? ESCAPE '\'` |
-| `sort`   | `?sort=title`, `?sort=-created_at` | Sort column: `id` (default), `title`, `done`, `created_at`, `updated_at`; prefix `-` for descending | `ORDER BY title COLLATE NOCASE, id` |
-| `limit`  | `?limit=2`        | Return at most this many tasks                             | `LIMIT ?` |
-| `offset` | `?offset=2`       | Skip this many matching tasks                              | `OFFSET ?` |
+| `done`   | `?done=true`      | Only done (`true`) or open (`false`) tasks                 | `WHERE done = $1` |
+| `search` | `?search=milk`    | Case-insensitive title substring (`%` and `_` match literally) | `WHERE title ILIKE $2 ESCAPE '\'` |
+| `sort`   | `?sort=title`, `?sort=-created_at` | Sort column: `id` (default), `title`, `done`, `created_at`, `updated_at`; prefix `-` for descending | `ORDER BY lower(title) COLLATE "C", id` |
+| `limit`  | `?limit=2`        | Return at most this many tasks                             | `LIMIT $3` |
+| `offset` | `?offset=2`       | Skip this many matching tasks                              | `OFFSET $4` |
 
 SQL can't take a column name as a bound parameter. So `sort` is checked against a whitelist and
 mapped to a fixed `ORDER BY` string in the code. Any other value is a **400**, and user text never
@@ -198,7 +267,7 @@ Content-Type: application/json
 Keep-Alive: timeout=5, max=100
 Content-Length: 112
 
-{"id":4,"title":"Buy milk","done":false,"created_at":"2026-12-18T18:46:55Z","updated_at":"2026-12-18T18:46:55Z"}
+{"id":4,"title":"Buy milk","done":false,"created_at":"2026-12-20T04:30:12Z","updated_at":"2026-12-20T04:30:12Z"}
 ```
 
 ```console
@@ -209,16 +278,6 @@ Connection: close
 Content-Length: 29
 
 {"error":"Task 42 not found"}
-```
-
-After `PUT /tasks/4 {"done": true}`, the rows read straight from the file:
-
-```console
-$ ./build/sqlite3 tasks.db "SELECT * FROM tasks;"
-1|Buy groceries|0|2026-12-18 18:46:51|2026-12-18 18:46:51
-2|Write the project README|1|2026-12-18 18:46:51|2026-12-18 18:46:51
-3|Walk the dog|0|2026-12-18 18:46:51|2026-12-18 18:46:51
-4|Buy milk|1|2026-12-18 18:46:55|2026-12-18 18:47:02
 ```
 
 More examples:
@@ -247,63 +306,94 @@ from Assignment 1; the only visible difference now is the two timestamp fields i
 ## Architecture
 
 ```
-HTTP (api.cpp) ──► TaskRepository (interface) ──► SqliteTaskRepository ──► sqlite.hpp (RAII) ──► SQLite C API
+HTTP (api.cpp) ──► TaskRepository (interface) ──► PostgresTaskRepository ──► postgres.hpp (RAII) ──► libpq ──► PostgreSQL
+                                              └─► SqliteTaskRepository   ──► sqlite.hpp   (RAII) ──► SQLite    (A2, tests only)
 ```
 
 - **`api.cpp`** parses and validates requests and builds the JSON responses. It only knows the
-  `TaskRepository` interface, never SQL.
-- **`TaskRepository`** has `list`, `get`, `create`, `update` and `remove`, plus `stats` and `reset`
-  for the two extra endpoints. To switch storage (PostgreSQL, a key-value store), write another
-  implementation and pass it to `register_routes` in `main.cpp`.
-- **`SqliteTaskRepository`** holds all the SQL. Each statement is a fixed string with `?1`, `?2`, …
-  placeholders that are filled with `bind_*()`.
-- **`sqlite.hpp`** is a small RAII wrapper. `Database` closes the connection, `Statement` finalizes
-  the prepared statement, and `Transaction` rolls back unless `commit()` was called, all in their
-  destructors. Errors are thrown as `sqlite::Error` and turned into a JSON 500 by the HTTP layer.
+  `TaskRepository` interface, never SQL. It turns any exception from the storage layer into a JSON 500.
+- **`TaskRepository`** has `list`, `get`, `create`, `update` and `remove`, plus `stats` and `reset`.
+- **`PostgresTaskRepository`** holds all the PostgreSQL SQL. Each statement is a fixed string with
+  `$1`, `$2`, … placeholders. The values are sent separately from the SQL text, so user input can never
+  change a query.
+- **`postgres.hpp`** is a small RAII wrapper. `Connection` closes the connection, `Result` frees the
+  result, and `Transaction` rolls back unless `commit()` was called, all in their destructors. Errors
+  are thrown as `pg::Error`, with the PostgreSQL SQLSTATE code.
+- **`main.cpp`** is the only file that picks an implementation.
 
-**Thread safety:** cpp-httplib handles requests on a thread pool. The repository uses one
-connection guarded by a `std::mutex`, so only one database call runs at a time inside the server.
-For a SQLite file on one machine this is fast enough, and it is easy to reason about. WAL mode lets
-other processes (the `sqlite3` shell, DB Browser) read while the server writes. The 5-second busy
-timeout makes a write wait while another process holds the lock, instead of failing straight away.
+**Thread safety:** cpp-httplib handles requests on a thread pool, and a libpq connection must not be
+used by two threads at once. The repository uses one connection guarded by a `std::mutex`, the
+same model as the SQLite version. That is simple and plenty for this API. A connection pool would let
+requests run in parallel, and is the obvious next step if this ever needs to scale.
+
+**Connection handling:** at startup the app retries for up to 10 seconds if PostgreSQL isn't
+reachable yet. A wrong password or a missing table fails at once with a clear message, because
+waiting won't fix those. While running, it reconnects if the database closed the connection.
 
 ## Tests
 
 ```bash
-cmake -S . -B build && cmake --build build && ctest --test-dir build --output-on-failure
+cmake -S . -B build && cmake --build build -j
+ctest --test-dir build --output-on-failure            # SQLite + API tests; PostgreSQL tests are skipped
 ```
 
-The tests use GoogleTest. Each test gets its own temporary database file, which is deleted afterwards.
+The PostgreSQL tests run when `TEST_DATABASE_URL` is set. Its database name must end in `_test`,
+because each test drops and recreates the `tasks` table from `db/init.sql`:
 
-- `tests/repository_tests.cpp` tests `SqliteTaskRepository` directly:
-  - the database file and table are created, with the expected columns, and WAL mode is on
-  - the example tasks are inserted only once across two startups, and never into a table that still has rows
-  - full CRUD, and the "not found" result for unknown ids
-  - data survives closing and reopening the repository, including the AUTOINCREMENT counter
-  - `updated_at` changes on update
-  - search treats `%` and `_` literally, and hostile titles are stored verbatim (bound parameters)
-  - filtering, sorting, pagination, stats and reset
-  - concurrent writes from 8 threads
-- `tests/api_tests.cpp` covers the HTTP API end to end, on a real server with a temporary database.
-  It includes every Assignment 1 API test: every status code (200, 201, 204, 400, 404), all
-  validation rules, filter, search, pagination, `/stats`, `/reset`, `/openapi.json` and `/docs`.
-  It also tests sorting and that tasks survive a server restart.
+```bash
+docker compose up -d db
+docker compose exec db createdb -U tasks tasks_test    # once
+set -a; source .env; set +a                            # exports TEST_DATABASE_URL
+ctest --test-dir build --output-on-failure             # 83 tests, none skipped
+```
+
+- `tests/postgres_repository_tests.cpp` tests `PostgresTaskRepository` directly:
+  - the table matches `init.sql`; a missing table, a wrong password and an unreachable server each give a clear error, and only the last one is retried
+  - the example tasks are inserted only once, even with 4 servers starting at the same moment
+  - full CRUD, "not found" for unknown ids, ids never reused, `updated_at` changes on update
+  - timestamps come out in UTC whatever the session's time zone
+  - hostile titles are stored verbatim (bound parameters), and `%`, `_` and `\` in searches match literally
+  - the `CHECK` constraint rejects blank titles written straight to the database
+  - data and the id sequence survive closing and reopening the connection
+  - the repository reconnects after the server ends its session
+  - filtering, sorting, pagination, stats, reset, and concurrent writes from 8 threads
+- `tests/api_tests.cpp`: every HTTP test runs twice, as `Storage/ApiTest.*/Sqlite` and
+  `Storage/ApiTest.*/Postgres`, with the same routes in front of each repository. That covers every status code,
+  all validation rules, filter, search, sort, pagination, `/stats`, `/reset`, `/docs`, and data surviving
+  a server restart.
+- `tests/repository_tests.cpp`: the Assignment 2 tests for `SqliteTaskRepository`, unchanged.
+
+The tests share one database, so CMake gives them a `RESOURCE_LOCK`, and `ctest -j` still runs them
+one at a time.
 
 ## Project layout
 
 ```
-├── CMakeLists.txt       # build + FetchContent dependencies (incl. SQLite amalgamation); embeds openapi.json
+├── docker-compose.yml   # app + postgres; `docker compose up` runs the whole stack
+├── .env.example         # template for .env (gitignored): passwords and connection strings
+├── Dockerfile           # builds and tests the app, then a slim runtime image with libpq
+├── db/
+│   └── init.sql         # the schema; run by the postgres image on a new volume
+├── scripts/
+│   └── prove-persistence.sh   # restart / down+up check
+├── CMakeLists.txt       # build + FetchContent dependencies; links libpq; embeds openapi.json
 ├── openapi.json         # OpenAPI 3.0 spec served at /openapi.json
-├── run.sh               # one-command build & run
-├── Dockerfile           # database in the /data volume (DB_PATH=/data/tasks.db)
+├── run.sh               # build & run outside docker (loads .env)
 ├── src/
-│   ├── main.cpp                    # reads DB_PATH/HOST/PORT, opens the DB, starts the server
-│   ├── api.cpp/.hpp                # routes, validation, JSON errors, Swagger UI page
-│   ├── task_repository.hpp/.cpp    # Task model + TaskRepository interface
-│   ├── sqlite_task_repository.*    # SQLite implementation (all the SQL lives here)
-│   └── sqlite.hpp/.cpp             # RAII wrapper: Database, Statement, Transaction
-└── tests/
-    ├── repository_tests.cpp        # storage-layer tests (GoogleTest)
-    ├── api_tests.cpp               # end-to-end HTTP tests (GoogleTest)
-    └── temp_database.hpp           # temporary database file helper
+│   ├── main.cpp                       # reads DATABASE_URL/HOST/PORT, connects, starts the server
+│   ├── api.cpp/.hpp                   # routes, validation, JSON errors, Swagger UI page (unchanged in A3)
+│   ├── task_repository.hpp/.cpp       # Task model + TaskRepository interface (unchanged in A3)
+│   ├── postgres_task_repository.*     # PostgreSQL implementation (all the SQL lives here)
+│   ├── postgres.hpp/.cpp              # RAII wrapper for libpq: Connection, Result, Transaction
+│   ├── sqlite_task_repository.*       # Assignment 2's SQLite implementation (tests only now)
+│   └── sqlite.hpp/.cpp                # RAII wrapper for SQLite
+├── tests/
+│   ├── postgres_repository_tests.cpp  # PostgreSQL storage tests
+│   ├── repository_tests.cpp           # SQLite storage tests
+│   ├── api_tests.cpp                  # end-to-end HTTP tests, run against both backends
+│   ├── test_postgres.hpp              # TEST_DATABASE_URL + schema reset helper
+│   └── temp_database.hpp              # temporary SQLite file helper
+└── docs/
+    ├── sqlite.md        # Assignment 2 notes: SQLite, DB Browser, the SQL I ran
+    └── *.png            # screenshots
 ```

@@ -24,3 +24,6 @@ tasks.db
 tasks.db-wal
 tasks.db-shm
 tasks.db-journal
+
+# Secrets: the real connection settings. .env.example is the committed template.
+.env

@@ -1,0 +1,46 @@
+# The whole stack, app + database, with one command:
+#
+#   cp .env.example .env      # once; then change the password in .env
+#   docker compose up --build
+#
+# Values like ${POSTGRES_USER} come from .env, which docker compose reads by itself.
+
+services:
+  db:
+    image: postgres:17
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:?set POSTGRES_USER in .env (cp .env.example .env)}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      POSTGRES_DB: ${POSTGRES_DB:?set POSTGRES_DB in .env}
+    volumes:
+      # The data lives in a named volume, so it survives restarts, `docker compose down`
+      # and rebuilds. Only `docker compose down -v` deletes it.
+      - pgdata:/var/lib/postgresql/data
+      # *.sql here runs once, when the volume is new: creates the tasks table.
+      - ./db:/docker-entrypoint-initdb.d:ro
+    ports:
+      # Published on localhost only, for psql and for running the app outside docker (./run.sh).
+      - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"
+    healthcheck:
+      # -h 127.0.0.1: while the init scripts run, the image starts a temporary server
+      # that only listens on a Unix socket. Checking over TCP only passes once the real one is up.
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 2s
+      timeout: 3s
+      retries: 15
+    restart: unless-stopped
+
+  app:
+    build: .
+    environment:
+      # Inside the compose network the database's host name is the service name, "db".
+      DATABASE_URL: postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB}
+    ports:
+      - "8000:8000"
+    depends_on:
+      db:
+        condition: service_healthy  # start the app only once Postgres accepts connections
+    restart: unless-stopped
+
+volumes:
+  pgdata:

@@ -5,3 +5,5 @@ cmake-build-*/
 .idea/
 tasks.db
 tasks.db-*
+.env
+docs/

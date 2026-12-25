@@ -1,9 +1,9 @@
 #include <pthread.h>
 
+#include <chrono>
 #include <csignal>
 #include <cstdlib>
 #include <exception>
-#include <filesystem>
 #include <iostream>
 #include <memory>
 #include <string>
@@ -12,13 +12,30 @@
 #include <httplib.h>
 
 #include "api.hpp"
-#include "sqlite_task_repository.hpp"
+#include "postgres_task_repository.hpp"
 
 namespace {
 
 std::string env_or(const char* name, const std::string& fallback) {
     const char* value = std::getenv(name);
     return (value && *value) ? value : fallback;
+}
+
+// Connects to PostgreSQL, retrying for a few seconds while the server is not
+// reachable yet (e.g. still starting). Errors that waiting won't fix (wrong
+// password, missing tasks table) are thrown at once.
+std::unique_ptr<PostgresTaskRepository> connect_with_retry(const std::string& database_url) {
+    constexpr int kAttempts = 10;
+    for (int attempt = 1;; ++attempt) {
+        try {
+            return std::make_unique<PostgresTaskRepository>(database_url);
+        } catch (const pg::Error& e) {
+            if (e.sqlstate() != pg::kServerUnavailable || attempt == kAttempts) throw;
+            std::cerr << "Database not reachable yet (attempt " << attempt << '/' << kAttempts
+                      << "), retrying in 1 s: " << e.what() << std::endl;
+            std::this_thread::sleep_for(std::chrono::seconds(1));
+        }
+    }
 }
 
 }  // namespace
@@ -41,19 +58,23 @@ int main() {
         return 1;
     }
 
-    // Where the SQLite database lives. Missing parent folders and the file itself are created.
-    const std::string db_path = env_or("DB_PATH", "./tasks.db");
-    std::unique_ptr<TaskRepository> repository;
+    // libpq connection string, e.g. postgresql://tasks:secret@localhost:5432/tasks.
+    // Comes from .env: docker compose passes it in, ./run.sh loads it.
+    const std::string database_url = env_or("DATABASE_URL", "");
+    if (database_url.empty()) {
+        std::cerr << "DATABASE_URL is not set. Copy .env.example to .env (cp .env.example .env) and start the "
+                     "stack with `docker compose up`, or see the README to run the app on its own.\n";
+        return 1;
+    }
+    std::unique_ptr<PostgresTaskRepository> repository;
     try {
-        const auto parent = std::filesystem::path(db_path).parent_path();
-        if (!parent.empty()) std::filesystem::create_directories(parent);
-        repository = std::make_unique<SqliteTaskRepository>(db_path);
+        repository = connect_with_retry(database_url);
     } catch (const std::exception& e) {
-        std::cerr << "Could not open database " << db_path << ": " << e.what() << '\n';
+        std::cerr << "Could not open the database: " << e.what() << '\n';
         return 1;
     }
     TaskRepository& store = *repository;
-    std::cout << "Using database " << std::filesystem::absolute(db_path).lexically_normal().string() << std::endl;
+    std::cout << "Using PostgreSQL " << repository->describe() << std::endl;
 
     httplib::Server server;
     register_routes(server, store);

@@ -1,7 +1,11 @@
-// HTTP-layer tests: the real server with a SqliteTaskRepository on a temporary
-// database file, started in-process on a random port and driven over HTTP with
-// cpp-httplib's client. These are the Assignment 1 API tests, ported to
-// GoogleTest, plus the new SQLite-specific behaviour.
+// HTTP-layer tests: the real server, started in-process on a random port and
+// driven over HTTP with cpp-httplib's client. These are the Assignment 1 API
+// tests, ported to GoogleTest, plus the behaviour added with SQLite.
+//
+// Every test runs twice, once per storage backend: ApiTest/Sqlite.* on a
+// temporary SQLite file and ApiTest/Postgres.* on the TEST_DATABASE_URL
+// database (skipped if that isn't set). The routes are the same code in both
+// runs; only the TaskRepository behind them changes.
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -23,8 +27,10 @@
 #include <nlohmann/json.hpp>
 
 #include "api.hpp"
+#include "postgres_task_repository.hpp"
 #include "sqlite_task_repository.hpp"
 #include "temp_database.hpp"
+#include "test_postgres.hpp"
 
 using json = nlohmann::json;
 
@@ -76,11 +82,21 @@ using Ids = std::vector<long long>;
     return ::testing::AssertionSuccess();
 }
 
-// Starts the API on a random port against the given database file.
+enum class Backend { Sqlite, Postgres };
+
+void PrintTo(Backend backend, std::ostream* os) { *os << (backend == Backend::Sqlite ? "Sqlite" : "Postgres"); }
+
+// `location` is a SQLite file path or a PostgreSQL connection string.
+std::unique_ptr<TaskRepository> open_repository(Backend backend, const std::string& location) {
+    if (backend == Backend::Sqlite) return std::make_unique<SqliteTaskRepository>(location);
+    return std::make_unique<PostgresTaskRepository>(location);
+}
+
+// Starts the API on a random port in front of the given repository.
 class RunningServer {
 public:
-    explicit RunningServer(const std::string& db_path) : repo_(db_path) {
-        register_routes(server_, repo_);
+    explicit RunningServer(std::unique_ptr<TaskRepository> repo) : repo_(std::move(repo)) {
+        register_routes(server_, *repo_);
         port_ = server_.bind_to_any_port("127.0.0.1");
         if (port_ <= 0) throw std::runtime_error("could not bind a test port");
         thread_ = std::thread([this] { server_.listen_after_bind(); });
@@ -98,27 +114,41 @@ public:
     int port() const { return port_; }
 
 private:
-    SqliteTaskRepository repo_;
+    std::unique_ptr<TaskRepository> repo_;  // declared first, so it outlives the server
     httplib::Server server_;
     std::thread thread_;
     std::unique_ptr<httplib::Client> client_;
     int port_ = 0;
 };
 
-class ApiTest : public ::testing::Test {
+class ApiTest : public ::testing::TestWithParam<Backend> {
 protected:
-    void SetUp() override { server_ = std::make_unique<RunningServer>(db_.path()); }
+    void SetUp() override {
+        if (GetParam() == Backend::Postgres) {
+            auto url = test_database_url();
+            if (!url) GTEST_SKIP() << SKIP_MESSAGE_NO_TEST_DATABASE;
+            location_ = *url;
+            recreate_tasks_table(location_);
+        } else {
+            location_ = db_.path();
+        }
+        start_server();
+    }
     void TearDown() override { server_.reset(); }
 
     httplib::Client& cli() { return server_->client(); }
 
-    // Stops the server and closes the database, then starts a fresh server on the same file.
+    // Stops the server and closes the database connection, then starts a fresh
+    // server on the same database.
     void restart_server() {
         server_.reset();
-        server_ = std::make_unique<RunningServer>(db_.path());
+        start_server();
     }
 
+    void start_server() { server_ = std::make_unique<RunningServer>(open_repository(GetParam(), location_)); }
+
     TempDatabase db_;
+    std::string location_;
     std::unique_ptr<RunningServer> server_;
 };
 
@@ -150,7 +180,7 @@ std::string raw_request_status_line(int port, const std::string& request) {
 // Meta
 // ---------------------------------------------------------------------------
 
-TEST_F(ApiTest, RootAndHealth) {
+TEST_P(ApiTest, RootAndHealth) {
     auto root = cli().Get("/");
     ASSERT_TRUE(root);
     EXPECT_EQ(root->status, 200);
@@ -162,7 +192,7 @@ TEST_F(ApiTest, RootAndHealth) {
     EXPECT_EQ(body_of(health), json::parse(R"({"status":"ok"})"));
 }
 
-TEST_F(ApiTest, OpenApiSpecAndSwaggerUi) {
+TEST_P(ApiTest, OpenApiSpecAndSwaggerUi) {
     auto spec_res = cli().Get("/openapi.json");
     ASSERT_TRUE(spec_res);
     ASSERT_EQ(spec_res->status, 200);
@@ -194,7 +224,7 @@ TEST_F(ApiTest, OpenApiSpecAndSwaggerUi) {
     EXPECT_NE(docs->body.find("/openapi.json"), std::string::npos);
 }
 
-TEST_F(ApiTest, UnknownRoutes) {
+TEST_P(ApiTest, UnknownRoutes) {
     EXPECT_TRUE(is_error(cli().Get("/nope"), 404, "No route"));
     EXPECT_TRUE(is_error(cli().Get("/tasks/1/extra"), 404, "No route"));
 }
@@ -203,7 +233,7 @@ TEST_F(ApiTest, UnknownRoutes) {
 // Read
 // ---------------------------------------------------------------------------
 
-TEST_F(ApiTest, ListTasks) {
+TEST_P(ApiTest, ListTasks) {
     auto res = cli().Get("/tasks");
     ASSERT_TRUE(res);
     ASSERT_EQ(res->status, 200);
@@ -219,7 +249,7 @@ TEST_F(ApiTest, ListTasks) {
     }
 }
 
-TEST_F(ApiTest, GetTask) {
+TEST_P(ApiTest, GetTask) {
     auto res = cli().Get("/tasks/1");
     ASSERT_TRUE(res);
     EXPECT_EQ(res->status, 200);
@@ -234,7 +264,7 @@ TEST_F(ApiTest, GetTask) {
 // Create
 // ---------------------------------------------------------------------------
 
-TEST_F(ApiTest, CreateTask) {
+TEST_P(ApiTest, CreateTask) {
     auto res = cli().Post("/tasks", R"({"title": "Read a book"})", kJson);
     ASSERT_TRUE(res);
     ASSERT_EQ(res->status, 201);
@@ -262,7 +292,7 @@ TEST_F(ApiTest, CreateTask) {
     EXPECT_EQ(body_of(res3)["id"], 6);
 }
 
-TEST_F(ApiTest, CreateTaskValidation) {
+TEST_P(ApiTest, CreateTaskValidation) {
     EXPECT_TRUE(is_error(cli().Post("/tasks", "", kJson), 400, "required"));
     EXPECT_TRUE(is_error(cli().Post("/tasks", "{not json", kJson), 400, "valid JSON"));
     EXPECT_TRUE(is_error(cli().Post("/tasks", R"(["title"])", kJson), 400, "object"));
@@ -283,7 +313,7 @@ TEST_F(ApiTest, CreateTaskValidation) {
 // Update
 // ---------------------------------------------------------------------------
 
-TEST_F(ApiTest, UpdateTask) {
+TEST_P(ApiTest, UpdateTask) {
     auto title_only = cli().Put("/tasks/1", R"({"title": "Buy groceries and bread"})", kJson);
     ASSERT_TRUE(title_only);
     EXPECT_EQ(title_only->status, 200);
@@ -306,7 +336,7 @@ TEST_F(ApiTest, UpdateTask) {
     EXPECT_EQ(body_of(persisted), body_of(both));
 }
 
-TEST_F(ApiTest, UpdateTaskValidation) {
+TEST_P(ApiTest, UpdateTaskValidation) {
     auto before = cli().Get("/tasks/1");
     ASSERT_TRUE(before);
 
@@ -333,7 +363,7 @@ TEST_F(ApiTest, UpdateTaskValidation) {
 // Delete
 // ---------------------------------------------------------------------------
 
-TEST_F(ApiTest, DeleteTask) {
+TEST_P(ApiTest, DeleteTask) {
     auto res = cli().Delete("/tasks/2");
     ASSERT_TRUE(res);
     EXPECT_EQ(res->status, 204);
@@ -348,7 +378,7 @@ TEST_F(ApiTest, DeleteTask) {
     EXPECT_EQ(ids_of(body_of(list)), (Ids{1, 3}));
 }
 
-TEST_F(ApiTest, FullCrudCycle) {
+TEST_P(ApiTest, FullCrudCycle) {
     auto created = cli().Post("/tasks", R"({"title": "Learn C++20"})", kJson);
     ASSERT_TRUE(created);
     ASSERT_EQ(created->status, 201);
@@ -383,7 +413,7 @@ TEST_F(ApiTest, FullCrudCycle) {
 // Persistence
 // ---------------------------------------------------------------------------
 
-TEST_F(ApiTest, TasksSurviveServerRestart) {
+TEST_P(ApiTest, TasksSurviveServerRestart) {
     auto a = cli().Post("/tasks", R"({"title": "Survives restarts"})", kJson);
     auto b = cli().Post("/tasks", R"({"title": "Gets deleted"})", kJson);
     ASSERT_TRUE(a && b);
@@ -406,7 +436,7 @@ TEST_F(ApiTest, TasksSurviveServerRestart) {
 // Query parameters
 // ---------------------------------------------------------------------------
 
-TEST_F(ApiTest, FilteringAndSearch) {
+TEST_P(ApiTest, FilteringAndSearch) {
     EXPECT_EQ(ids_of(body_of(cli().Get("/tasks?done=true"))), (Ids{2}));
     EXPECT_EQ(ids_of(body_of(cli().Get("/tasks?done=false"))), (Ids{1, 3}));
     EXPECT_TRUE(is_error(cli().Get("/tasks?done=maybe"), 400, "'done'"));
@@ -420,7 +450,7 @@ TEST_F(ApiTest, FilteringAndSearch) {
     EXPECT_EQ(ids_of(body_of(cli().Get("/tasks?search=%25"))), (Ids{}));  // '%' is literal, not a wildcard
 }
 
-TEST_F(ApiTest, Sorting) {
+TEST_P(ApiTest, Sorting) {
     cli().Post("/tasks", R"({"title": "apple"})", kJson);
     EXPECT_EQ(ids_of(body_of(cli().Get("/tasks?sort=title"))), (Ids{4, 1, 3, 2}));
     EXPECT_EQ(ids_of(body_of(cli().Get("/tasks?sort=-title"))), (Ids{2, 3, 1, 4}));
@@ -435,7 +465,7 @@ TEST_F(ApiTest, Sorting) {
     EXPECT_EQ(body_of(cli().Get("/tasks")).size(), 4u);
 }
 
-TEST_F(ApiTest, Pagination) {
+TEST_P(ApiTest, Pagination) {
     cli().Post("/tasks", R"({"title": "Fourth"})", kJson);
     cli().Post("/tasks", R"({"title": "Fifth"})", kJson);
 
@@ -463,14 +493,14 @@ TEST_F(ApiTest, Pagination) {
 // Extras
 // ---------------------------------------------------------------------------
 
-TEST_F(ApiTest, Stats) {
+TEST_P(ApiTest, Stats) {
     EXPECT_EQ(body_of(cli().Get("/stats")), json::parse(R"({"total":3,"done":1,"open":2})"));
     cli().Put("/tasks/1", R"({"done": true})", kJson);
     cli().Post("/tasks", R"({"title": "New"})", kJson);
     EXPECT_EQ(body_of(cli().Get("/stats")), json::parse(R"({"total":4,"done":2,"open":2})"));
 }
 
-TEST_F(ApiTest, Reset) {
+TEST_P(ApiTest, Reset) {
     cli().Delete("/tasks/1");
     cli().Put("/tasks/2", R"({"title": "Changed"})", kJson);
     cli().Post("/tasks", R"({"title": "Extra"})", kJson);
@@ -487,7 +517,7 @@ TEST_F(ApiTest, Reset) {
     EXPECT_EQ(body_of(cli().Get("/tasks")), body_of(reset));
 }
 
-TEST_F(ApiTest, BodylessPostAndPutAnswerImmediately) {
+TEST_P(ApiTest, BodylessPostAndPutAnswerImmediately) {
     const int port = server_->port();
     EXPECT_EQ(raw_request_status_line(port, "POST /tasks HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"),
               "HTTP/1.1 400 Bad Request");
@@ -496,3 +526,8 @@ TEST_F(ApiTest, BodylessPostAndPutAnswerImmediately) {
     EXPECT_EQ(raw_request_status_line(port, "POST /reset HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"),
               "HTTP/1.1 200 OK");
 }
+
+INSTANTIATE_TEST_SUITE_P(Storage, ApiTest, ::testing::Values(Backend::Sqlite, Backend::Postgres),
+                         [](const ::testing::TestParamInfo<Backend>& info) {
+                             return info.param == Backend::Sqlite ? "Sqlite" : "Postgres";
+                         });

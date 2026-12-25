@@ -47,6 +47,11 @@ FetchContent_MakeAvailable(httplib json sqlite)
 # SQLite library (+ optional sqlite3 shell from the same amalgamation)
 # ---------------------------------------------------------------------------
 find_package(Threads REQUIRED)
+
+# PostgreSQL client library (libpq). Not downloaded: it comes from the system.
+#   Debian/Ubuntu: sudo apt install libpq-dev     (the Dockerfile does this)
+find_package(PostgreSQL REQUIRED)
+
 add_library(sqlite3 STATIC ${sqlite_SOURCE_DIR}/sqlite3.c)
 target_include_directories(sqlite3 SYSTEM PUBLIC ${sqlite_SOURCE_DIR})
 target_compile_definitions(sqlite3
@@ -79,6 +84,8 @@ file(CONFIGURE
 # ---------------------------------------------------------------------------
 add_library(task_core STATIC
   src/api.cpp
+  src/postgres.cpp
+  src/postgres_task_repository.cpp
   src/sqlite.cpp
   src/sqlite_task_repository.cpp
   src/task_repository.cpp)
@@ -87,7 +94,7 @@ target_include_directories(task_core
   PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/generated)
 target_link_libraries(task_core
   PUBLIC  httplib::httplib nlohmann_json::nlohmann_json
-  PRIVATE sqlite3)
+  PRIVATE sqlite3 PostgreSQL::PostgreSQL)
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
   target_compile_options(task_core PRIVATE -Wall -Wextra -Wpedantic)
 endif()
@@ -107,7 +114,14 @@ if(TASK_API_BUILD_TESTS)
   include(GoogleTest)
   add_executable(task_api_tests
     tests/repository_tests.cpp
+    tests/postgres_repository_tests.cpp
     tests/api_tests.cpp)
-  target_link_libraries(task_api_tests PRIVATE task_core sqlite3 GTest::gtest_main)
-  gtest_discover_tests(task_api_tests DISCOVERY_TIMEOUT 30)
+  target_link_libraries(task_api_tests PRIVATE task_core sqlite3 PostgreSQL::PostgreSQL GTest::gtest_main)
+  # The PostgreSQL tests recreate the schema from db/init.sql before each test.
+  target_compile_definitions(task_api_tests PRIVATE
+    TASK_API_INIT_SQL="${CMAKE_CURRENT_SOURCE_DIR}/db/init.sql")
+  # The PostgreSQL tests share one test database, so they must not run in
+  # parallel (ctest -j): RESOURCE_LOCK makes ctest run them one at a time.
+  gtest_discover_tests(task_api_tests DISCOVERY_TIMEOUT 30
+    PROPERTIES RESOURCE_LOCK test_database)
 endif()
