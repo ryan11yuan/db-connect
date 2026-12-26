@@ -154,12 +154,68 @@ created within the same second by when they were really created, not by id.
 4. `docker compose down` **deletes both containers**, keeping the volume, and `docker compose up -d` creates new ones. Then `GET /tasks/{id}` must still return it.
 5. The row is also read straight from PostgreSQL with `psql`, and the script shows the `pgdata` volume that holds it.
 
-**My run:**
-
-<!-- TODO: run ./scripts/prove-persistence.sh and paste its output here -->
+**My run** (26 Dec 2026, Docker Desktop on WSL 2; the image build output is left out):
 
 ```text
-(output of ./scripts/prove-persistence.sh goes here)
+== Start the stack (docker compose up -d --build --wait)
+ Container a2db-db-1  Running
+ Container a2db-app-1  Recreate
+ Container a2db-app-1  Recreated
+ Container a2db-db-1  Waiting
+ Container a2db-db-1  Healthy
+ Container a2db-app-1  Starting
+ Container a2db-app-1  Started
+ Container a2db-db-1  Waiting
+ Container a2db-app-1  Waiting
+ Container a2db-app-1  Healthy
+ Container a2db-db-1  Healthy
+== Create a task
+{"id":5,"title":"Persistence check 2026-12-26T02:45:26Z","done":false,"created_at":"2026-12-26T02:45:30Z","updated_at":"2026-12-26T02:45:30Z"}
+== Restart the app and database containers (docker compose restart app db)
+ Container a2db-app-1  Restarting
+ Container a2db-db-1  Restarting
+ Container a2db-app-1  Started
+ Container a2db-db-1  Started
+== Read task 5 back
+{"id":5,"title":"Persistence check 2026-12-26T02:45:26Z","done":false,"created_at":"2026-12-26T02:45:30Z","updated_at":"2026-12-26T02:45:30Z"}
+== Remove the containers, keep the volume (docker compose down), then start again
+ Container a2db-app-1  Stopping
+ Container a2db-app-1  Stopped
+ Container a2db-app-1  Removing
+ Container a2db-app-1  Removed
+ Container a2db-db-1  Stopping
+ Container a2db-db-1  Stopped
+ Container a2db-db-1  Removing
+ Container a2db-db-1  Removed
+ Network a2db_default  Removing
+ Network a2db_default  Removed
+ Network a2db_default  Creating
+ Network a2db_default  Created
+ Container a2db-db-1  Creating
+ Container a2db-db-1  Created
+ Container a2db-app-1  Creating
+ Container a2db-app-1  Created
+ Container a2db-db-1  Starting
+ Container a2db-db-1  Started
+ Container a2db-db-1  Waiting
+ Container a2db-db-1  Healthy
+ Container a2db-app-1  Starting
+ Container a2db-app-1  Started
+ Container a2db-db-1  Waiting
+ Container a2db-app-1  Waiting
+ Container a2db-db-1  Healthy
+ Container a2db-app-1  Healthy
+== Read task 5 back
+{"id":5,"title":"Persistence check 2026-12-26T02:45:26Z","done":false,"created_at":"2026-12-26T02:45:30Z","updated_at":"2026-12-26T02:45:30Z"}
+== The same row, straight from PostgreSQL
+ id |                 title                  | done |          created_at
+----+----------------------------------------+------+-------------------------------
+  5 | Persistence check 2026-12-26T02:45:26Z | f    | 2026-12-26 02:45:30.279467+00
+(1 row)
+== Volume holding the data
+DRIVER    VOLUME NAME
+local     a2db_pgdata
+PASS: task 5 survived a container restart and docker compose down/up.
 ```
 
 The automated tests check the same thing without Docker: `PostgresRepositoryTest.DataSurvivesCloseAndReopen`
@@ -346,6 +402,19 @@ docker compose exec db createdb -U tasks tasks_test    # once
 set -a; source .env; set +a                            # exports TEST_DATABASE_URL
 ctest --test-dir build --output-on-failure             # 83 tests, none skipped
 ```
+
+Or without installing anything locally: build the Dockerfile's build stage and run the tests in it,
+on the compose network (the database host is then `db`):
+
+```bash
+set -a; source .env; set +a
+docker build --target build -t task-api-build .
+docker run --rm --network a2db_default \
+  -e TEST_DATABASE_URL="postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@db:5432/tasks_test" \
+  task-api-build ctest --test-dir build --output-on-failure
+```
+
+That is how I ran them against the compose database (PostgreSQL 17.12): 83 passed, none skipped.
 
 - `tests/postgres_repository_tests.cpp` tests `PostgresTaskRepository` directly:
   - the table matches `init.sql`; a missing table, a wrong password and an unreachable server each give a clear error, and only the last one is retried
